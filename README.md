@@ -305,15 +305,16 @@ For unnamed-time reports it falls back to the actual S3 index object's
 LastModified time, never the local fetch time.
 
 Review `allure-navigation/public/index.html` and `plan.json`. Preserve the whole
-directory as the rollback artifact. These are separate, explicit write commands:
+directory as the rollback artifact. Regenerate version 1 plans before publishing.
+Rollback still accepts version 1 artifacts. These are separate, explicit write commands:
 
 ```bash
 allure-history-s3 publish --plan allure-navigation/plan.json
 allure-history-s3 rollback --plan allure-navigation/plan.json
 ```
 
-Publication validates that the listed source and previous indexes have not
-changed since preview, then uses conditional writes for only the planned HTML and
+Publication validates all listed keys and ETags, including unchanged indexes and
+cached pointers, then uses conditional writes for only the planned HTML and
 latest-report pointers. Each successful operation is recorded locally. A shared
 prefix lock serialises publishers, including different CI jobs/projects using that scope.
 Changed sources require a new preview; conflicts are never overwritten blindly.

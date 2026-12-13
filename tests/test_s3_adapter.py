@@ -350,3 +350,39 @@ def test_cli_uses_standard_endpoint_region_credentials_and_addressing_config(tmp
     monkeypatch.setattr(s3, "prepare", inspect_client)
     assert s3.main(["index", "--s3-uri", "s3://reports/team", "--public-url",
                     "https://reports.example.test", "--output-dir", str(tmp_path / "plan")]) == 0
+
+
+@pytest.mark.parametrize("change", ["delete", "replace"])
+@pytest.mark.parametrize("page", ["latest/index.html", ".allure-history-navigation.json"])
+def test_publish_validates_unchanged_navigation_too(tmp_path, store, change, page):
+    s3.apply_plan(prepare(tmp_path, store), store)
+    store.add("archive/new/job_1/index.html", b"report")
+    plan = prepare(tmp_path / "second", store)
+    alias = "dev/another-project/feature/" + page
+    assert alias not in {op["key"] for op in json.loads(plan.read_text())["operations"]}
+    if change == "delete":
+        del store.objects["archive/" + alias]
+    else:
+        store.add("archive/" + alias, b"changed")
+    before = deepcopy(store.objects)
+    with pytest.raises(RuntimeError, match="changed"):
+        s3.apply_plan(plan, store)
+    assert store.objects == before
+
+
+def test_legacy_plan_can_only_be_used_for_rollback(tmp_path, store):
+    before = deepcopy(store.objects)
+    path = prepare(tmp_path, store)
+    plan = json.loads(path.read_text())
+    assert plan["version"] == 2
+    s3.save_plan(path, dict(plan, version=1))
+    with pytest.raises(ValueError, match="create a new plan"):
+        s3.apply_plan(path, store)
+    assert not store.writes
+
+    s3.save_plan(path, plan)
+    s3.apply_plan(path, store)
+    published = json.loads(path.read_text())
+    s3.save_plan(path, dict(published, version=1))
+    s3.apply_plan(path, store, rollback=True)
+    assert store.objects == before

@@ -57,9 +57,8 @@ def validate_navigation_root(prefix: str, objects: dict) -> None:
         raise ValueError("--s3-uri must select a navigation root, not an Allure report")
 
 
-def fingerprint(objects: dict, navigation: list[str]) -> str:
-    ignored = set(navigation)
-    values = sorted((key, item["ETag"]) for key, item in objects.items() if key not in ignored)
+def fingerprint(objects: dict) -> str:
+    values = sorted((key, item["ETag"]) for key, item in objects.items())
     return sha256(json.dumps(values).encode()).hexdigest()
 
 
@@ -182,9 +181,9 @@ def prepare(args, client) -> Path:
             previous = {"etag": response["ETag"], "sha256": sha256(body).hexdigest(), "headers": headers}
         operations.append({"key": key, "action": "replace" if previous else "create",
                            "sha256": sha256(data).hexdigest(), "previous": previous})
-    plan = {"version": 1, "s3_uri": args.s3_uri, "public_url": args.public_url,
+    plan = {"version": 2, "s3_uri": args.s3_uri, "public_url": args.public_url,
             "reports": reports, "navigation": navigation,
-            "source_fingerprint": fingerprint(objects, navigation), "state": "prepared",
+            "source_fingerprint": fingerprint(objects), "state": "prepared",
             "operations": operations}
     path = output / "plan.json"
     save_plan(path, plan)
@@ -194,7 +193,7 @@ def prepare(args, client) -> Path:
 
 def load_plan(path: Path) -> dict:
     plan = json.loads(path.read_text(encoding="utf-8"))
-    if plan.get("version") != 1:
+    if plan.get("version") not in (1, 2):
         raise ValueError("Unsupported plan version")
     storage_location(plan["s3_uri"])
     reports = set(plan["reports"])
@@ -257,12 +256,14 @@ def publish_lock(client, bucket: str, prefix: str):
 def apply_plan(path: Path, client, *, rollback: bool = False) -> None:
     plan = load_plan(path)
     bucket, prefix = storage_location(plan["s3_uri"])
+    if not rollback and plan["version"] == 1:
+        raise ValueError("Version 1 plans cannot verify unchanged indexes; create a new plan")
     if not rollback and plan["state"] != "prepared":
         raise ValueError("Plan was already attempted; roll it back or create a new plan")
     with publish_lock(client, bucket, prefix):
         objects = inventory(client, bucket, prefix)
         if not rollback:
-            if fingerprint(objects, plan["navigation"]) != plan["source_fingerprint"]:
+            if fingerprint(objects) != plan["source_fingerprint"]:
                 raise RuntimeError("Source tree changed; create a new plan")
             for entry in plan["operations"]:
                 expected = (entry["previous"] or {}).get("etag")
@@ -381,7 +382,7 @@ def publish_job(args, client) -> None:
         tree.check_unchanged()
         for scope, objects in previous.items():
             current = inventory(client, bucket, prefix + scope + "/", include_markers=True)
-            if fingerprint(current, []) != fingerprint(objects, []):
+            if fingerprint(current) != fingerprint(objects):
                 raise RuntimeError("S3 report/history changed during generation; refusing to publish")
 
         # Publish report assets before its entry page, and prune only after navigation succeeds.
