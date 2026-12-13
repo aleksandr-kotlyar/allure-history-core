@@ -25,11 +25,11 @@ jobs:
         run: pytest -q
 
   runtime:
+    if: github.ref_type != 'tag'
     needs: test
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v7
 
@@ -38,11 +38,7 @@ jobs:
         env:
           IMAGE_REPOSITORY: ghcr.io/${{ github.repository }}
         run: |
-          tag="sha-${GITHUB_SHA}"
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            tag="${GITHUB_REF_NAME}"
-          fi
-          echo "name=${IMAGE_REPOSITORY,,}:${tag}" >> "$GITHUB_OUTPUT"
+          echo "name=${IMAGE_REPOSITORY,,}:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Build runtime once
         env:
@@ -58,16 +54,33 @@ jobs:
           IMAGE: ${{ steps.image.outputs.name }}
         run: bash scripts/smoke-runtime.sh "$IMAGE"
 
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request' && github.repository == 'aleksandr-kotlyar/allure-history-core'
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish tested runtime
-        if: github.event_name != 'pull_request' && github.repository == 'aleksandr-kotlyar/allure-history-core'
+  mirror_release:
+    name: Mirror published Core YYYY.CORE.0
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'aleksandr-kotlyar/allure-history-core'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Copy the published manifest and verify the digest
         env:
-          IMAGE: ${{ steps.image.outputs.name }}
-        run: docker push "$IMAGE"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$GITHUB_REF_NAME"
+          [[ "$version" =~ ^[1-9][0-9]{3}\.[1-9][0-9]*\.0$ ]]
+          source="registry.gitlab.com/aleksandr-kotlyar/allure-history-core"
+          target="ghcr.io/aleksandr-kotlyar/allure-history-core"
+          release=$(curl -fsS "https://gitlab.com/api/v4/projects/83324453/releases/$version")
+          test "$(jq -r '.commit.id' <<< "$release")" = "$GITHUB_SHA"
+          sudo apt-get update && sudo apt-get install -y skopeo
+          digest=$(skopeo inspect --raw "docker://$source:$version" | sha256sum | cut -d' ' -f1)
+          jq -e --arg pin "$source@sha256:$digest" '.description | contains($pin)' <<< "$release"
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          tags=$(skopeo list-tags "docker://$target")
+          if ! jq -e --arg tag "$version" '.Tags | index($tag) != null' <<< "$tags"; then
+            skopeo copy --all --preserve-digests "docker://$source@sha256:$digest" "docker://$target:$version"
+          fi
+          test "$(skopeo inspect --raw "docker://$target:$version" | sha256sum | cut -d' ' -f1)" = "$digest"
+          echo "Core $version | $target@sha256:$digest" >> "$GITHUB_STEP_SUMMARY"

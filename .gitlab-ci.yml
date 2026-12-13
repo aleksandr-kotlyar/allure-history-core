@@ -1,9 +1,14 @@
 stages:
   - test
   - build
+  - release
   - notify
 
 test:
+  rules:
+    - if: &component_tag '$CI_PROJECT_ID == "83324453" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "pipeline" && $CI_UPSTREAM_PROJECT_ID == "24847075"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
   image: python:3.14.5-alpine
   stage: test
   script:
@@ -11,15 +16,21 @@ test:
     - pip install --no-cache-dir -r requirements.txt
     - pytest -q
 
-.docker:
-  image: docker:29.3.1
-  stage: build
-  services:
-    - docker:29.3.1-dind
+check-core-version:
+  stage: test
+  image: python:3.14.5-alpine
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+  script:
+    - python3 -m scripts.release_version
 
 build-runtime-image:
-  extends: .docker
+  stage: build
+  image: docker:29.3.1
+  services:
+    - docker:29.3.1-dind
   rules:
+    - if: &release_tag '$CI_PROJECT_ID == "83324453" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
       changes:
@@ -34,36 +45,49 @@ build-runtime-image:
   script:
     - set -euo pipefail
     - apk add --no-cache bash python3
-    - image="$CI_REGISTRY_IMAGE:sha-$CI_COMMIT_SHA"
+    - image="$CI_REGISTRY_IMAGE:build-$CI_PIPELINE_ID"
     - docker build
         --label "org.opencontainers.image.source=$CI_PROJECT_URL"
         --label "org.opencontainers.image.revision=$CI_COMMIT_SHA"
         --tag "$image" .
-    # The Docker service shares the project directory with the job, including bind mounts.
     - TMPDIR="$CI_PROJECT_DIR" bash scripts/smoke-runtime.sh "$image"
     - |
-      if [ "$CI_PIPELINE_SOURCE" = "push" ] && [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
         printf '%s' "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
         docker push "$image"
       fi
 
-mirror-runtime-image:
-  extends: .docker
+tag-core-image:
+  stage: release
+  image: python:3.14.5-alpine
+  resource_group: core-image-tags
   rules:
-    - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^sha-/'
+    - if: *release_tag
   script:
-    - set -euo pipefail
-    - runtime_image_tag="$CI_COMMIT_TAG"
-    - printf '%s' "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - docker pull "ghcr.io/aleksandr-kotlyar/allure-history-core:$runtime_image_tag"
-    - docker tag "ghcr.io/aleksandr-kotlyar/allure-history-core:$runtime_image_tag" "$CI_REGISTRY_IMAGE:$runtime_image_tag"
-    - docker push "$CI_REGISTRY_IMAGE:$runtime_image_tag"
+    - python3 -m scripts.publish_core
+  artifacts:
+    paths: [core-release.md]
+    expire_in: 1 week
+
+publish-core-release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  needs: [tag-core-image]
+  resource_group: core-releases
+  rules:
+    - if: *release_tag
+  script:
+    - cat core-release.md
+  release:
+    name: "Allure History Core $CI_COMMIT_TAG"
+    tag_name: "$CI_COMMIT_TAG"
+    description: "./core-release.md"
 
 notify-component:
   stage: notify
-  needs: [build-runtime-image]
+  needs: [publish-core-release]
   rules:
-    - if: '$CI_PROJECT_ID == "83324453" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: *release_tag
   trigger:
     project: aleksandr-kotlyar/allure-history-gitlab
     branch: master
@@ -71,3 +95,12 @@ notify-component:
     forward:
       yaml_variables: false
       pipeline_variables: false
+
+tag-component-image:
+  stage: notify
+  image: python:3.14.5-alpine
+  resource_group: component-image-tags
+  rules:
+    - if: *component_tag
+  script:
+    - python3 -m scripts.tag_component_image

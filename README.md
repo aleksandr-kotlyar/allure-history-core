@@ -354,38 +354,38 @@ python3 -m pip install -r requirements.txt
 pytest
 ```
 
-GitHub CI builds the runtime, generates a real Allure smoke report, and publishes
-the tested image as `ghcr.io/aleksandr-kotlyar/allure-history-core:<version>` for
-release tags, or `sha-<commit>` for branch pushes. Publishing runs only in the
-upstream repository. Pull requests build and smoke-test without publishing.
-
 The image includes both `allure-history-github` and `allure-history-gitlab`
 adapters. The GitHub adapter restores and updates the storage branch, runs Core,
 and exports `report-url` and `public-dir` through `GITHUB_OUTPUT`. GitHub Pages
 deployment remains in the calling workflow.
 
-After the GitHub tag build succeeds, push the same tag to GitLab. Its tag
-pipeline copies that image to
-`registry.gitlab.com/aleksandr-kotlyar/allure-history-core:<version>` using the
-existing GitLab CI registry credentials. It does not rebuild the runtime.
-Keep the GHCR package public so consumers and forks can pull without credentials.
+## Release versions
 
-On a push to the default branch, GitLab runs the tests, builds the Core image
-and runs `scripts/smoke-runtime.sh` against that image. Only a successful run
-pushes `registry.gitlab.com/aleksandr-kotlyar/allure-history-core:sha-<commit>`.
-Branch pipelines that change the image build or smoke check run the same checks
-without pushing. The `sha-` prefix is reserved for these tested builds.
+Core uses `YYYY.CORE.0`. Use the year of the Core tag pipeline and increment
+the middle number once per published version, including bug fixes. The first
+version each year is `YYYY.1.0`. Existing tags keep their original meaning.
+For example, the first series after `2026.4.1` is `2026.5.0`.
 
-After the push, `notify-component` starts the GitLab component's image check.
-The component looks up the commit from the upstream pipeline and opens or
-updates a draft MR for the tested digest. A maintainer merges it manually.
-If the check fails, retry `notify-component` to reuse the published image.
-For a missed event, start a pipeline on the component's `master` branch with
-`action` set to `check-core-image`.
+Each adapter uses `YYYY.CORE.N` and starts its own counter at 1 on each
+Core version. Component `2026.5.7` and Action `2026.5.2` both require the
+digest of `2026.5.0`, even if an adapter ships the following year.
 
-Adapters pin a tested core release independently of their own release version.
-The `2026.4.1` image includes checksum-verified `s5cmd` for S3-compatible
-storage and installs the runtime under `/opt/allure-history-core`.
+1. Check the next version in `check-core-version`. Add its own section to
+   `CHANGELOG.md` before tagging the tested commit on GitLab.
+2. The tag pipeline checks the version, tests the code and smoke-tests the
+   image. It promotes that exact manifest from `build-<pipeline ID>` to the
+   version tag and records the image, digest and commit in the GitLab release.
+   Branch builds stop after testing.
+3. After publication, `notify-component` proposes the released digest. Retry
+   the trigger or run `check-core-image` on component master to catch up.
+4. The same Git tag on the same commit in the Core GitHub repository copies
+   the published manifest to GHCR and checks its digest. The Action can
+   adopt it after this step. Both registries must allow public pulls.
+
+A component release triggers `tag-component-image` in Core. It verifies the
+published commit and the pins in all templates before adding `gitlab-<version>`.
+The Action uses `github-<version>` in GHCR. Aliases never require a rebuild.
+Keep version and adapter tags in the registry cleanup policy.
 
 ## Manual GitHub Sync
 
@@ -398,7 +398,3 @@ git remote add github git@github.com:aleksandr-kotlyar/allure-history-core.git
 git fetch gitlab --tags
 git push github refs/remotes/gitlab/master:refs/heads/master
 ```
-
-Publish release tags to GitHub first with `git push github <release-tag>`.
-Wait for the image build and smoke check, then push the same tag to GitLab so
-its registry mirror job can pull the published GHCR image.
