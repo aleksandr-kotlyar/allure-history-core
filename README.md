@@ -376,6 +376,13 @@ pushes `registry.gitlab.com/aleksandr-kotlyar/allure-history-core:sha-<commit>`.
 Branch pipelines that change the image build or smoke check run the same checks
 without pushing. The `sha-` prefix is reserved for these tested builds.
 
+After the push, `notify-component` starts the GitLab component's image check.
+The component looks up the commit from the upstream pipeline and opens or
+updates a draft MR for the tested digest. A maintainer merges it manually.
+If the check fails, retry `notify-component` to reuse the published image.
+For a missed event, start a pipeline on the component's `master` branch with
+`action` set to `check-core-image`.
+
 Adapters pin a tested core release independently of their own release version.
 The `2026.4.1` image includes checksum-verified `s5cmd` for S3-compatible
 storage and installs the runtime under `/opt/allure-history-core`.

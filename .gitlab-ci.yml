@@ -1,6 +1,7 @@
 stages:
   - test
   - build
+  - notify
 
 test:
   image: python:3.14.5-alpine
@@ -57,3 +58,16 @@ mirror-runtime-image:
     - docker pull "ghcr.io/aleksandr-kotlyar/allure-history-core:$runtime_image_tag"
     - docker tag "ghcr.io/aleksandr-kotlyar/allure-history-core:$runtime_image_tag" "$CI_REGISTRY_IMAGE:$runtime_image_tag"
     - docker push "$CI_REGISTRY_IMAGE:$runtime_image_tag"
+
+notify-component:
+  stage: notify
+  needs: [build-runtime-image]
+  rules:
+    - if: '$CI_PROJECT_ID == "83324453" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  trigger:
+    project: aleksandr-kotlyar/allure-history-gitlab
+    branch: master
+    strategy: mirror
+    forward:
+      yaml_variables: false
+      pipeline_variables: false
