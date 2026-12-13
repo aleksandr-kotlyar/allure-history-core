@@ -1,3 +1,5 @@
+import pytest
+
 from prune_reports import prune_reports
 
 
@@ -52,3 +54,11 @@ def test_prune_reports_keeps_latest_alias(tmp_path):
     assert "history" in remaining
     assert "job_25" in remaining
     assert "job_20" in remaining
+
+
+def test_standalone_prune_rejects_nonpositive_limits_before_deletion(tmp_path):
+    report = create_report(tmp_path, 1)
+    for keep in (0, -1):
+        with pytest.raises(ValueError, match="positive"):
+            prune_reports(tmp_path, keep=keep)
+        assert report.is_dir()

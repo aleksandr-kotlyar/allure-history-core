@@ -101,6 +101,9 @@ def configure_branding(args: argparse.Namespace) -> None:
 
 
 def build_report(args: argparse.Namespace) -> int:
+    from prune_reports import validate_retention
+
+    validate_retention(args.reports_to_keep)
     configure_branding(args)
     from generate_index import is_indexable_folder
 

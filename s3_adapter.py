@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from allure_history import http_base_url, index_reports
 import generate_index as gui
+from prune_reports import DEFAULT_REPORTS_TO_KEEP, validate_retention
 from report_paths import path_segment, report_group_path
 from s3_tree import inventory, navigation_metadata, relative_key, SparseTree
 
@@ -315,9 +316,8 @@ def publish_job(args, client) -> None:
     if not prefix:
         raise ValueError("Report publication requires a dedicated, non-root S3 prefix")
     public_url = http_base_url(args.public_url)
-    keep = int(provider.env_or("REPORTS_TO_KEEP", "30"))
-    if keep < 1:
-        raise ValueError("REPORTS_TO_KEEP must be positive for report publication")
+    keep = int(provider.env_or("REPORTS_TO_KEEP", str(DEFAULT_REPORTS_TO_KEEP)))
+    validate_retention(keep)
     provider.validate_runtime_commands()
     provider.ensure_results_present()
     public = Path(args.public_dir).resolve()

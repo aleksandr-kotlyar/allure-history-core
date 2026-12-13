@@ -6,6 +6,11 @@ from pathlib import Path
 DEFAULT_REPORTS_TO_KEEP = 30
 
 
+def validate_retention(keep: int) -> None:
+    if keep < 1:
+        raise ValueError("--reports-to-keep (REPORTS_TO_KEEP) must be positive")
+
+
 def job_id(report_dir):
     try:
         return int(report_dir.name.removeprefix("job_"))
@@ -34,6 +39,7 @@ def check_retention(folder: Path, incoming: Path, keep: int) -> None:
 
 
 def prune_reports(path, keep=DEFAULT_REPORTS_TO_KEEP):
+    validate_retention(keep)
     reports_dir = Path(path)
     if not reports_dir.exists():
         print(f"Reports path does not exist: {reports_dir}")
@@ -43,7 +49,7 @@ def prune_reports(path, keep=DEFAULT_REPORTS_TO_KEEP):
         iter_jobs(reports_dir),
         key=retention_key,
     )
-    reports_to_delete = job_reports[:-keep] if keep > 0 else job_reports
+    reports_to_delete = job_reports[:-keep]
 
     for report in reports_to_delete:
         shutil.rmtree(report)

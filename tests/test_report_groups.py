@@ -93,6 +93,17 @@ def test_custom_groups_restore_their_own_history_and_prune_only_their_snapshots(
     assert all(target_exists_in_public_tree(public, target) for _, _, target in references)
 
 
+@pytest.mark.parametrize("keep", ["0", "-1"])
+def test_invalid_retention_does_not_touch_results_or_public(tmp_path, monkeypatch, keep):
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "test-result.json").write_text("{}")
+    monkeypatch.setattr(allure_history.subprocess, "run", lambda *a, **k: pytest.fail("Allure invoked"))
+    assert allure_history.main(build_args(tmp_path, "team", "1") + ["--reports-to-keep", keep]) == 1
+    assert not (results / "executor.json").exists()
+    assert not (tmp_path / "public").exists()
+
+
 @pytest.mark.parametrize("value", [
     "/absolute", "../outside", "team/../outside", "team/./branch", "team//branch", "team/",
     "team\\branch", "team/\nbranch", "team/\x00branch", "team/\x7fbranch",

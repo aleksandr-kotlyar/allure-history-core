@@ -55,6 +55,8 @@ allure-history smoke \
 
 ## Runtime Contract
 
+`--reports-to-keep` (`REPORTS_TO_KEEP` in CI) must be positive and defaults to 30.
+
 The `build-report` command expects an existing or empty public storage tree. It:
 
 1. Restores `{public}/{environment}/{branch}/history` into the Allure results.
