@@ -366,3 +366,17 @@ def test_retry_cleans_only_its_own_incomplete_upload(publication):
     assert f"{ROOT}/job_3/index.html" in client.objects
     assert f"{ROOT}/job_3/data/obsolete.txt" not in client.objects
     assert f"{ROOT}/job_4/data/obsolete.txt" in client.objects
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+def test_failed_retry_restores_live_report(publication, after_write):
+    args, client, _, comments = publication
+    for name in ("index.html", "widgets/summary.json", "app.js"):
+        client.add(f"{ROOT}/job_3/{name}", b"original", ContentType="text/plain")
+    before = deepcopy(client.objects)
+    client.fail_key = f"{ROOT}/job_3/widgets/summary.json"
+    client.fail_after_write = after_write
+    with pytest.raises(RuntimeError, match="synthetic"):
+        s3.publish_job(args, client)
+    assert client.objects == before
+    assert not comments

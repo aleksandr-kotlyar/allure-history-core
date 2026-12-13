@@ -222,6 +222,11 @@ and conditional lock, including the navigation commands below. A busy prefix
 fails rather than overwriting a publisher's work. AWS credentials, endpoint and
 addressing-style configuration use the standard boto3 chain.
 
+When replacing an existing snapshot, the publisher downloads the files it will
+overwrite to temporary storage. If a snapshot upload fails, it restores those
+files and removes new ones while holding the prefix lock. A killed process or
+a second failure during recovery can still require a retry.
+
 S3 publication is atomic per object, not per report tree. A failed transfer can
 leave partial new report files; old report retention and history are not advanced
 when snapshot upload fails. Until its entry page is present, a new job prefix

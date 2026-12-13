@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -309,6 +310,43 @@ def transfer_files(operation, files) -> None:
             pass
 
 
+@contextmanager
+def protect_snapshot(client, bucket, prefix, previous, files, config):
+    """Keep a local undo copy only when replacing a published snapshot."""
+    if "index.html" not in previous:
+        yield
+        return
+
+    with TemporaryDirectory() as directory:
+        backup = Path(directory)
+        headers = {}
+
+        def save(key):
+            path = backup / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            meta = client.head_object(Bucket=bucket, Key=prefix + key, IfMatch=previous[key]["ETag"])
+            headers[key] = {k: meta[k] for k in BACKUP_HEADERS if k in meta}
+            client.download_file(bucket, prefix + key, str(path), Config=config)
+
+        transfer_files(save, files & previous.keys())
+        try:
+            yield
+        except Exception:
+            # All in-flight transfers have stopped. Include writes whose response was lost.
+            current = inventory(client, bucket, prefix)
+
+            def restore(key):
+                if key in headers:
+                    client.upload_file(str(backup / key), bucket, prefix + key,
+                                       ExtraArgs=headers[key], Config=config)
+                elif key in current:
+                    client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=current[key]["ETag"])
+
+            transfer_files(restore, files - {"index.html"})
+            restore("index.html")
+            raise
+
+
 def publish_job(args, client) -> None:
     from boto3.s3.transfer import TransferConfig
 
@@ -387,9 +425,11 @@ def publish_job(args, client) -> None:
                 raise RuntimeError("S3 report/history changed during generation; refusing to publish")
 
         # Publish report assets before its entry page, and prune only after navigation succeeds.
-        transfer_files(upload, (path for path in snapshot.rglob("*")
-                                if path.is_file() and path != snapshot / "index.html"))
-        upload(snapshot / "index.html")
+        scope = (group / report_name).as_posix()
+        files = {path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*") if path.is_file()}
+        with protect_snapshot(client, bucket, prefix + scope + "/", previous[scope], files, config):
+            transfer_files(upload, (snapshot / key for key in files if key != "index.html"))
+            upload(snapshot / "index.html")
         history = snapshot.parent / "history"
         transfer_files(upload, (path for path in history.rglob("*") if path.is_file()))
         navigation = set()
