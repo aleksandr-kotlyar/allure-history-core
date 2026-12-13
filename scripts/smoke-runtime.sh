@@ -37,11 +37,15 @@ PY
 
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "$smoke_dir:/work" -w /work \
+  -e ALLURE_HISTORY_CLI_VERSION=2.42.0 \
   -e CI_JOB_ID=2 -e CI_PAGES_URL=https://reports.example.test/prefix \
   -e CI_PIPELINE_URL=https://ci.example.test/2 \
   -e ALLURE_HISTORY_GROUP_PATH='dev/project/custom group' \
   -e REPORTS_TO_KEEP=1 \
   --entrypoint allure-history-gitlab "$image" build-report
+
+# Check the generator recorded in the actual report before job_3 prunes it.
+grep -F "'allureVersion': '2.42.0'" "$smoke_dir/pages-worktree/public/dev/project/custom group/job_2/index.html"
 
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "$smoke_dir:/work" -w /work \

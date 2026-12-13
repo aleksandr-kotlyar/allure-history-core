@@ -2,28 +2,35 @@
 
 ## Unreleased
 
-### Fixed
-
-- GitLab MR and GitHub PR comments open the report overview when there are no
-  failed or broken tests, and the categories page when either count is positive.
-
 ### Added
 
-- Full S3 report publication for GitLab and GitHub, including history restoration,
-  custom report groups, scoped retention, navigation, comments, and action outputs.
-- Read-only navigation previews for existing report trees, timestamp snapshots,
-  explicit navigation roots, and an optional project intro.
-- S3 metadata-only indexing, conditional publication plans, backups, and rollback.
-- GitHub adapter and CLI for persistent report history, pull request comments,
-  fork-aware Pages URLs, and GitHub Action outputs.
-- GitHub runtime build, real Allure report smoke check, and GHCR publishing.
+- Incremental S3 publishing for GitLab and GitHub, with per-group history,
+  retention, latest links, MR/PR comments and GitHub Action outputs.
+- Custom group paths for Pages and S3, with separate history for each group.
+- Navigation previews for existing reports, including timestamped archives.
+  S3 supports metadata-only indexing, GUI refresh and resumable navigation
+  rollback from a saved plan.
+- Optional `ALLURE_HISTORY_CLI_VERSION` for generating a report with another
+  exact Allure 2.x release. Matching versions require no download.
 
 ### Changed
 
+- The runtime now bundles Allure CLI 2.46.2 (previously 2.42.0).
 - Core versions use `YYYY.CORE.0`. GitLab publishes the tested manifest and
-  records its digest before suggesting an update to the component and syncing
-  the default branch and release tag to GitHub. GitHub Actions copies the same
-  manifest to GHCR.
+  records its digest before suggesting a component update and syncing the
+  default branch and original release tag to GitHub. GitHub Actions copies
+  the same manifest to GHCR.
+
+### Fixed
+
+- Repeated jobs no longer double-count history. Empty reports, overlapping
+  output paths and nonpositive retention limits are rejected.
+- Pages publishers rebuild against concurrent branch updates. Local and Git
+  retention use report times. S3 retains its numeric job ID window.
+- S3 ignores incomplete uploads, restores replaced snapshots on upload failure
+  and checks for changed navigation before applying a plan.
+- MR and PR comments use the published report status and link to the overview
+  for clean runs. GitLab also searches later pages for existing comments.
 
 ## 2026.4.1 (2026-10-26)
 

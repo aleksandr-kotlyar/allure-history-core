@@ -4,7 +4,7 @@ RUN apk update \
     && apk upgrade \
     && apk --no-cache add curl git openjdk17-jre
 
-ARG ALLURE_VERSION=2.42.0
+ARG ALLURE_VERSION=2.46.2
 RUN wget -q -O /tmp/allure-commandline.tgz \
     "https://repo.maven.apache.org/maven2/io/qameta/allure/allure-commandline/${ALLURE_VERSION}/allure-commandline-${ALLURE_VERSION}.tgz" \
     && tar -zxf /tmp/allure-commandline.tgz -C / \
@@ -45,7 +45,7 @@ COPY LICENSE /usr/share/licenses/allure-history-core/LICENSE
 WORKDIR /opt/allure-history-core
 COPY requirements-runtime.txt ./
 RUN pip install --no-cache-dir -r requirements-runtime.txt
-COPY allure_history.py generate_index.py github_adapter.py gitlab_adapter.py s3_adapter.py s3_tree.py prune_reports.py pages_publish.py report_paths.py smoke_public_pages.py ./
+COPY allure_cli.py allure_history.py generate_index.py github_adapter.py gitlab_adapter.py s3_adapter.py s3_tree.py prune_reports.py pages_publish.py report_paths.py smoke_public_pages.py ./
 COPY bin/allure-history bin/allure-history-github bin/allure-history-gitlab bin/allure-history-s3 bin/allure-history-s3-refresh-gui /usr/local/bin/
 RUN chmod +x /usr/local/bin/allure-history /usr/local/bin/allure-history-github /usr/local/bin/allure-history-gitlab /usr/local/bin/allure-history-s3 /usr/local/bin/allure-history-s3-refresh-gui
 

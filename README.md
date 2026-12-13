@@ -75,6 +75,19 @@ ID and folder name as tie-breakers. A late job that would immediately expire
 fails before replacing a snapshot or group history. Incremental S3 publication
 keeps its existing numeric ID window.
 
+### Allure CLI version
+
+Core bundles Allure 2.46.2. Pages and S3 publishers accept an optional
+`allure-version` input. For direct CLI use, set `ALLURE_HISTORY_CLI_VERSION`
+before running `build-report` or `publish-job`. For example, set it to `2.42.0`
+to generate a report with the previous CLI.
+
+An empty or matching version uses the installed CLI without a download.
+Another exact `2.x.y` version requires access to Maven Central. Core verifies
+the archive's SHA-256, extracts it into a temporary directory for this report
+and removes it afterwards. An invalid version or failed download stops the job.
+Indexing existing reports does not run Allure.
+
 ## Custom report groups
 
 Set `--group-path` to place each new report in a custom relative directory,

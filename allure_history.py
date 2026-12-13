@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from allure_cli import allure_command
 from prune_reports import DEFAULT_REPORTS_TO_KEEP, check_retention, prune_reports
 from report_paths import check_disjoint, path_segment, public_report_url, report_group_path
 from smoke_public_pages import (
@@ -237,17 +238,11 @@ def build_report(args: argparse.Namespace) -> int:
         build_order=report_id,
     )
 
-    subprocess.run(
-        [
-            args.allure_command,
-            "generate",
-            str(results_dir),
-            "-o",
-            str(generated_report_dir),
-            "--clean",
-        ],
-        check=True,
-    )
+    with allure_command(args.allure_command, os.environ.get("ALLURE_HISTORY_CLI_VERSION", "")) as command:
+        subprocess.run(
+            [command, "generate", str(results_dir), "-o", str(generated_report_dir), "--clean"],
+            check=True,
+        )
 
     summary = read_report_summary(generated_report_dir)
     if not (generated_report_dir / "index.html").is_file() or not summary or summary.total < 1:
