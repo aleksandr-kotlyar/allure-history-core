@@ -83,8 +83,12 @@ def write_executor(
         "reportUrl": report_url,
         "buildUrl": build_url,
         "buildName": build_name,
-        "buildOrder": build_order,
     }
+    # Allure discards the entire executor if buildOrder cannot be read as a Java long.
+    if build_order.isascii() and build_order.isdecimal():
+        digits = build_order.lstrip("0") or "0"
+        if len(digits) <= 19 and int(digits) <= 2**63 - 1:
+            executor["buildOrder"] = digits
     results_dir.mkdir(parents=True, exist_ok=True)
     (results_dir / "executor.json").write_text(
         json.dumps(executor, indent=2) + "\n",

@@ -167,3 +167,18 @@ def test_write_executor_encodes_report_path_segments(tmp_path):
         report_url
         == "https://example.test/project/test%20env/feature%20login/job_123/"
     )
+
+
+def test_executor_only_sets_build_order_for_ids_that_fit_an_allure_long(tmp_path):
+    for report_id in ("linux-42", "9223372036854775808", "１２", "42", "9223372036854775807"):
+        report_url = allure_history.write_executor(
+            tmp_path, pages_base_url="https://reports.test", group_path=Path("team"),
+            report_name=f"job_{report_id}", ci_name="CI", ci_type="ci",
+            build_url="https://ci.test/42", build_name="Build", build_order=report_id,
+        )
+        executor = json.loads((tmp_path / "executor.json").read_text())
+        assert executor["reportUrl"] == report_url
+        if report_id in ("42", "9223372036854775807"):
+            assert executor["buildOrder"] == report_id
+        else:
+            assert "buildOrder" not in executor
