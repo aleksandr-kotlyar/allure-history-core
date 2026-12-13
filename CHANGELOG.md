@@ -2,35 +2,63 @@
 
 ## Unreleased
 
+## 2026.5.0
+
+Publish Allure reports directly to S3 from GitLab CI or GitHub Actions.
+Core restores the group's history and uploads the new report without
+downloading the full archive. You can keep MR and PR comments without
+setting up Pages, a storage branch or a Git push token.
+
 ### Added
 
-- Incremental S3 publishing for GitLab and GitHub, with per-group history,
-  retention, latest links, MR/PR comments and GitHub Action outputs.
-- Custom group paths for Pages and S3, with separate history for each group.
-- Navigation previews for existing reports, including timestamped archives.
-  S3 supports metadata-only indexing, GUI refresh and resumable navigation
-  rollback from a saved plan.
-- Optional `ALLURE_HISTORY_CLI_VERSION` for generating a report with another
-  exact Allure 2.x release. Matching versions require no download.
+- Use `group-path` on Pages or S3 to keep separate histories, `latest/` links
+  and retention limits for each project, environment or browser.
+- Preview navigation for existing reports, including timestamped archives,
+  without moving or regenerating them. On S3, you can refresh the entire
+  archive's navigation and roll back those changes from a saved plan.
+- Select an exact Allure CLI 2.x version with `allure-version` in compatible
+  adapters or `ALLURE_HISTORY_CLI_VERSION` when running Core directly.
+
+Use these settings under `inputs` in GitLab or `with` in GitHub Actions.
+For a separate Firefox history, change the last path segment to `firefox`.
+
+```yaml
+s3-uri: s3://reports/team/checkout
+public-url: https://reports.example.com/team/checkout
+group-path: dev/checkout/preview/chrome
+allure-version: "2.42.0"
+```
 
 ### Changed
 
-- The runtime now bundles Allure CLI 2.46.2 (previously 2.42.0).
-- Core versions use `YYYY.CORE.0`. GitLab publishes the tested manifest and
-  records its digest before suggesting a component update and syncing the
-  default branch and original release tag to GitHub. GitHub Actions copies
-  the same manifest to GHCR.
+- Core now bundles Allure CLI **2.46.2**. Omit `allure-version` to use it
+  without a download. To keep **2.42.0**, use the setting above. Core fetches
+  the requested version from Maven Central and checks its SHA-256 and CLI
+  version before generating the report. A failed check stops the job.
+- Core releases use `YYYY.CORE.0`. The GitLab and GitHub adapters have
+  independent release numbers. Choose an adapter that pins Core `2026.5.0`
+  to use `allure-version`.
 
 ### Fixed
 
-- Repeated jobs no longer double-count history. Empty reports, overlapping
-  output paths and nonpositive retention limits are rejected.
-- Pages publishers rebuild against concurrent branch updates. Local and Git
-  retention use report times. S3 retains its numeric job ID window.
-- S3 ignores incomplete uploads, restores replaced snapshots on upload failure
-  and checks for changed navigation before applying a plan.
-- MR and PR comments use the published report status and link to the overview
-  for clean runs. GitLab also searches later pages for existing comments.
+- Retrying the same report ID no longer duplicates its history entries.
+  Pages publishers rebuild if another job updates the storage branch.
+- S3 skips incomplete uploads and rejects stale navigation plans. If a
+  replacement upload fails, Core attempts to restore the previous snapshot.
+- MR and PR comments link to the report overview when there are no failed
+  or broken tests. GitLab also finds existing comments on later pages.
+
+### Upgrade notes
+
+- The default layout remains `environment/branch`. Changing `group-path`
+  starts a new history without moving previous reports. Reserved names such
+  as `latest`, `history`, `data` and `job_*` also apply to the default layout.
+- Set `reports-to-keep` to at least 1 (default 30). Pages and local storage
+  keep the newest reports by time. S3 keeps the highest numeric job IDs.
+  Empty reports and overlapping input and output directories now fail the job.
+- For S3 publication, use a dedicated prefix below the bucket root and an
+  endpoint that supports conditional writes and deletes. Navigation rollback
+  cannot recover expired reports.
 
 ## 2026.4.1 (2026-10-26)
 
