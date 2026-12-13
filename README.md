@@ -93,6 +93,10 @@ public/dev/qa_python/qa-mdsp-latest/
   history/
 ```
 
+If a group also contains subgroups, its `latest/` link and badge select only
+its own direct reports. Folders without direct reports can still show the latest
+report from their descendants.
+
 The path can have one or many levels. Directories and navigation are created
 automatically. CI expands the variables before calling Core; Core accepts the
 resulting path literally, without evaluating variables or templates. Spaces and

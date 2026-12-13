@@ -1027,11 +1027,8 @@ def iter_report_folders(folder: Path) -> list[Path]:
 
 def latest_report_for(folder: Path) -> Path | None:
     reports = iter_report_folders(folder)
-
-    if not reports:
-        return None
-
-    return sorted(reports, key=entry_sort_key)[0]
+    direct = [report for report in reports if report.parent == folder]
+    return min(direct or reports, key=entry_sort_key, default=None)
 
 
 def is_indexable_folder(folder: Path) -> bool:

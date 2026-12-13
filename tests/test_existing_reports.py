@@ -145,3 +145,17 @@ def test_source_root_cannot_be_a_report(tmp_path):
     assert allure_history.main(["index", "--public-dir", str(root),
                                "--output-dir", str(tmp_path / "out"),
                                "--report-base-url", "https://reports.test"]) == 1
+
+
+def test_nested_groups_have_independent_latest_links_and_badges(tmp_path):
+    root = tmp_path / "tree"
+    for path, day in (("team/job_10", 10), ("team/sub/job_11", 11)):
+        report(root / path)
+        (root / path / ".modified_at").write_text(f"2026-10-{day}T00:00:00Z")
+    output = tmp_path / "preview"
+    gui.index_tree(root, output_dir=output, report_base_url="https://reports.test")
+    for group, job in (("team", "job_10"), ("team/sub", "job_11")):
+        folder = output / group
+        assert f"https://reports.test/{group}/{job}/" in (folder / "latest/index.html").read_text()
+        assert 'class="latest-badge"' in (folder / "index.html").read_text()
+    assert 'href="team/latest/"' in (output / "index.html").read_text()
