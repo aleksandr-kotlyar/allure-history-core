@@ -103,7 +103,9 @@ Unicode names are preserved on disk and encoded in URLs. `--environment` and
 Each exact group path has its own Allure history, `latest/`, and snapshot
 retention. Include the branch or project in the path when they must have separate
 histories. Snapshot IDs must be unique within a group; publishing the same ID
-replaces that snapshot. Changing the path starts a new group; it does not move
+replaces that snapshot. Core removes matching URL-linked trend and test entries
+from the history copy passed to Allure before a retry.
+Changing the path starts a new group; it does not move
 old reports. Core's JSON output includes `group_path`, `snapshot_dir`, and the
 actual `report_url`; executor links and adapter comments use the same path.
 

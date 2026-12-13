@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from prune_reports import DEFAULT_REPORTS_TO_KEEP, check_retention, prune_reports
 from report_paths import path_segment, public_report_url, report_group_path
@@ -100,6 +100,56 @@ def configure_branding(args: argparse.Namespace) -> None:
     os.environ.update({key: value for key, value in values.items() if value is not None})
 
 
+def remove_previous_run(history: Path, report_name: str) -> None:
+    """Remove a replaced snapshot from the private copy passed to Allure."""
+    suffix = "/" + quote(report_name, safe="")
+
+    def matches(item: dict) -> bool:
+        # Allure appends /#testresult/<uid> to the executor report URL.
+        url = item.get("reportUrl") if isinstance(item, dict) else None
+        return isinstance(url, str) and url.partition("#")[0].rstrip("/").endswith(suffix)
+
+    for path in history.glob("*-trend.json"):
+        trend = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(trend, list):
+            remaining = [row for row in trend if not matches(row)]
+            if len(remaining) != len(trend):
+                path.write_text(json.dumps(remaining), encoding="utf-8")
+
+    path = history / "history.json"
+    if not path.is_file():
+        return
+    raw = path.read_text(encoding="utf-8")
+    if suffix not in raw:
+        return
+    tests = json.loads(raw)
+    if not isinstance(tests, dict):
+        return
+    changed = False
+    for test_id, test in list(tests.items()):
+        if not isinstance(test, dict) or not isinstance(test.get("items"), list):
+            continue
+        items = test["items"]
+        removed = [item for item in items if matches(item)]
+        if not removed:
+            continue
+        changed = True
+        test["items"] = [item for item in items if not matches(item)]
+        # Allure retains cumulative counters beyond the bounded list of items.
+        counts = test.get("statistic")
+        if not isinstance(counts, dict):
+            raise ValueError(f"Missing history statistics for {test_id}")
+        for item in removed:
+            for key in ("total", item.get("status", "unknown")):
+                if not isinstance(counts.get(key), int) or counts[key] < 1:
+                    raise ValueError(f"Invalid history count for {test_id}: {key}")
+                counts[key] -= 1
+        if not counts["total"]:
+            del tests[test_id]
+    if changed:
+        path.write_text(json.dumps(tests), encoding="utf-8")
+
+
 def build_report(args: argparse.Namespace) -> int:
     from prune_reports import validate_retention
 
@@ -136,6 +186,7 @@ def build_report(args: argparse.Namespace) -> int:
 
     if history_dir.is_dir():
         shutil.copytree(history_dir, results_history)
+        remove_previous_run(results_history, report_name)
         print(f"Restored previous Allure history from {history_dir}.")
     else:
         print(f"No previous Allure history for '{group_path.as_posix()}'.")

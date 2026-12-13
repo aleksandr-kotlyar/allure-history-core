@@ -115,6 +115,41 @@ def test_group_path_rejects_ambiguous_or_reserved_segments(value):
         report_group_path(value, "dev", "main")
 
 
+def test_retry_removes_only_matching_history_before_generation(tmp_path, monkeypatch):
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "test-result.json").write_text("{}")
+    group = tmp_path / "public/team"
+    (group / "job_1").mkdir(parents=True)
+    (group / "job_1/index.html").write_text("previous")
+    history = group / "history"
+    history.mkdir()
+    urls = ["https://reports.test/prefix/team/job_1/", "https://reports.test/prefix/team/job_11/"]
+    trend = [{"reportUrl": url, "buildOrder": i} for url, i in zip(urls, (1, 11))]
+    for name in ("history", "categories", "retry", "duration"):
+        (history / f"{name}-trend.json").write_text(json.dumps(trend))
+    items = [{"reportUrl": url + "/#testresult/id", "status": "passed"} for url in urls]
+    previous = {"test": {"items": items, "statistic": {"passed": 40, "total": 40}}}
+    (history / "history.json").write_text(json.dumps(previous))
+
+    def generate(command, **kwargs):
+        restored = results / "history"
+        for path in history.glob("*-trend.json"):
+            assert json.loads((restored / path.name).read_text()) == trend[1:]
+        data = json.loads((restored / "history.json").read_text())
+        assert data["test"]["items"] == items[1:]
+        assert data["test"]["statistic"] == {"passed": 39, "total": 39}
+        assert json.loads((history / "history.json").read_text()) == previous
+        output = Path(command[4])
+        (output / "widgets").mkdir(parents=True)
+        (output / "index.html").write_text("replacement")
+        (output / "widgets/summary.json").write_text('{"statistic":{"total":1}}')
+
+    monkeypatch.setattr(allure_history.subprocess, "run", generate)
+    assert allure_history.main(build_args(tmp_path, "team", "1")) == 0
+    assert (group / "job_1/index.html").read_text() == "replacement"
+
+
 def test_group_path_uses_ci_values_literally_without_a_template_language():
     assert report_group_path("проект/Chrome & Firefox", "", "") == Path("проект/Chrome & Firefox")
     assert report_group_path("reports", "ignored", "ignored") == Path("reports")
