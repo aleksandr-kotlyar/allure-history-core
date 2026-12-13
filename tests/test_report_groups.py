@@ -22,6 +22,33 @@ def build_args(tmp_path, group, report_id):
     ]
 
 
+def test_retention_uses_report_time_and_rejects_expired_jobs_before_publication(tmp_path):
+    from tests.test_allure_history import fake_allure
+    from tests.test_existing_reports import snapshot
+
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "test-result.json").write_text("{}")
+    executable = fake_allure(tmp_path)
+
+    def build(number, day):
+        return allure_history.main(build_args(tmp_path, "team", number) + [
+            "--modified-at", f"2026-10-{day}T00:00:00Z", "--allure-command", str(executable),
+        ])
+
+    assert build("102", 11) == 0
+    group = tmp_path / "public/team"
+    (group / "history/trend.json").write_text("{}")
+    assert build("101", 12) == 0
+    assert (group / "job_101/index.html").is_file()
+    assert not (group / "job_102").exists()
+    assert "../job_101/" in (group / "latest/index.html").read_text()
+    (group / "history/trend.json").write_text("{}")
+    before = snapshot(group)
+    assert build("103", 10) == 1
+    assert snapshot(group) == before
+
+
 def test_custom_groups_restore_their_own_history_and_prune_only_their_snapshots(tmp_path, monkeypatch):
     results = tmp_path / "results"
     results.mkdir()

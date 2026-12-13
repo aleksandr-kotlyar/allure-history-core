@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from prune_reports import DEFAULT_REPORTS_TO_KEEP, prune_reports
+from prune_reports import DEFAULT_REPORTS_TO_KEEP, check_retention, prune_reports
 from report_paths import path_segment, public_report_url, report_group_path
 from smoke_public_pages import (
     DEFAULT_ATTEMPTS,
@@ -162,15 +162,12 @@ def build_report(args: argparse.Namespace) -> int:
     )
 
     snapshot_dir = group_dir / report_name
+    modified_at = args.modified_at or utc_timestamp()
+    (generated_report_dir / ".modified_at").write_text(f"{modified_at}\n", encoding="utf-8")
+    check_retention(group_dir, generated_report_dir, args.reports_to_keep)
     if snapshot_dir.exists():
         shutil.rmtree(snapshot_dir)
     shutil.copytree(generated_report_dir, snapshot_dir)
-
-    modified_at = args.modified_at or utc_timestamp()
-    (snapshot_dir / ".modified_at").write_text(
-        f"{modified_at}\n",
-        encoding="utf-8",
-    )
 
     if history_dir.exists():
         shutil.rmtree(history_dir)

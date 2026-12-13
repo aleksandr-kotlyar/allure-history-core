@@ -13,6 +13,26 @@ def job_id(report_dir):
         return -1
 
 
+def retention_key(report: Path) -> tuple:
+    from generate_index import parse_modified_at, read_modified_at
+
+    modified = parse_modified_at(read_modified_at(report))
+    return (modified.timestamp() if modified else float("-inf"), job_id(report), report.name)
+
+
+def iter_jobs(folder: Path):
+    return (entry for entry in folder.iterdir()
+            if entry.name.startswith("job_") and not entry.is_symlink() and entry.is_dir())
+
+
+def check_retention(folder: Path, incoming: Path, keep: int) -> None:
+    key = retention_key(incoming)
+    newer = sum(retention_key(report) > key
+                for report in iter_jobs(folder) if report.name != incoming.name)
+    if newer >= keep:
+        raise ValueError(f"{incoming.name} falls outside the {keep} most recent reports in {folder}")
+
+
 def prune_reports(path, keep=DEFAULT_REPORTS_TO_KEEP):
     reports_dir = Path(path)
     if not reports_dir.exists():
@@ -20,13 +40,8 @@ def prune_reports(path, keep=DEFAULT_REPORTS_TO_KEEP):
         return 0
 
     job_reports = sorted(
-        (
-            child
-            for child in reports_dir.iterdir()
-            if child.is_dir() and child.name.startswith("job_")
-        ),
-        # Stable ties let storage adapters plan the same retention remotely.
-        key=lambda report: (job_id(report), report.name),
+        iter_jobs(reports_dir),
+        key=retention_key,
     )
     reports_to_delete = job_reports[:-keep] if keep > 0 else job_reports
 

@@ -67,6 +67,11 @@ The `build-report` command expects an existing or empty public storage tree. It:
 The command does not clone, commit, push, or deploy. Those operations remain in
 the provider adapter.
 
+Local and Git-backed publications retain jobs by report time, with numeric job
+ID and folder name as tie-breakers. A late job that would immediately expire
+fails before replacing a snapshot or group history. Incremental S3 publication
+keeps its existing numeric ID window.
+
 ## Custom report groups
 
 Set `--group-path` to place each new report in a custom relative directory,

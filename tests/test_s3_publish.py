@@ -172,6 +172,14 @@ def test_existing_report_cannot_be_used_as_the_storage_root(publication):
     assert client.objects == before
 
 
+def test_s3_preserves_its_id_window_even_with_out_of_order_times(publication):
+    args, client, _, _ = publication
+    client.add(f"{ROOT}/job_2/.modified_at", b"2099-01-01T00:00:00Z")
+    s3.publish_job(args, client)
+    assert f"{ROOT}/job_2/index.html" not in client.objects
+    assert f"{ROOT}/job_3/index.html" in client.objects
+
+
 def test_retained_reports_and_unrelated_files_are_never_mirrored_or_pruned(publication, monkeypatch):
     args, client, _, _ = publication
     monkeypatch.setenv("REPORTS_TO_KEEP", "2")

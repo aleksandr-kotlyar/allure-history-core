@@ -180,11 +180,10 @@ class SparseTree:
         for name in sorted(folders - gui.HIDDEN_INDEX_ENTRIES):
             child = folder / name
             if folder == self.group and (name in self.expired or name == self.report_name):
-                # Core will replace the current snapshot and prune these markers.
-                (self.public / child / "widgets").mkdir(parents=True, exist_ok=True)
-                (self.public / child / gui.INDEX_FILENAME).touch()
-            else:
-                self.restore_folder(child)
+                # S3 has already selected its ID window. Only surviving jobs
+                # should participate in the local time-based retention check.
+                continue
+            self.restore_folder(child)
 
     def check_unchanged(self) -> None:
         for folder, before in self.listings.items():
