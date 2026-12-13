@@ -557,37 +557,28 @@ def comment_mr() -> None:
         return
     print(f"MR comment: authenticated as user id {current_user_id}")
 
-    notes_url = (
-        f"{require_env('CI_API_V4_URL')}/projects/{require_env('CI_PROJECT_ID')}"
-        f"/merge_requests/{require_env('CI_MERGE_REQUEST_IID')}/notes?sort=desc&per_page=100"
-    )
-    _, notes_data = gitlab_api_request("GET", notes_url, token)
-    match_info = find_existing_note(notes_data, current_user_id)
-    note_action = "create"
-    existing_note_id = ""
-
-    if match_info.startswith("OWN:"):
-        existing_note_id = match_info.removeprefix("OWN:")
-        note_action = "update"
-    elif match_info.startswith("FOREIGN:"):
-        print(
-            "MR comment: found "
-            f"{match_info.removeprefix('FOREIGN:')} marker note(s) from other user(s); creating a new note for current token user."
-        )
-    elif match_info.startswith("NONE:"):
-        counts = match_info.removeprefix("NONE:")
-        marker_count, total_count = counts.split("/", 1)
-        print(
-            f"MR comment: no matching notes ({marker_count} marker, {total_count} total notes on MR)."
-        )
-    else:
-        print("MR comment: no notes response from API.")
-
     note_base_url = (
         f"{require_env('CI_API_V4_URL')}/projects/{require_env('CI_PROJECT_ID')}"
         f"/merge_requests/{require_env('CI_MERGE_REQUEST_IID')}/notes"
     )
-    if note_action == "update" and existing_note_id:
+    page = 1
+    per_page = 100
+    existing_note_id = ""
+    while True:
+        url = f"{note_base_url}?sort=desc&per_page={per_page}&page={page}"
+        status, notes = gitlab_api_request("GET", url, token)
+        if status != 200 or not isinstance(notes, list):
+            print(f"MR comment: could not read notes page {page} (HTTP {status:03d}). Skipping comment.")
+            return
+        match = find_existing_note(notes, current_user_id)
+        if match.startswith("OWN:"):
+            existing_note_id = match.removeprefix("OWN:")
+            break
+        if len(notes) < per_page:
+            break
+        page += 1
+
+    if existing_note_id:
         print(f"MR comment: updating note {existing_note_id}...")
         status, _ = gitlab_api_request(
             "PUT",

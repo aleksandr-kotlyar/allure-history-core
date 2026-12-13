@@ -380,3 +380,44 @@ def test_find_existing_note_supports_current_report_link_marker():
     ]
 
     assert gitlab_adapter.find_existing_note(notes, "42") == "OWN:123"
+
+
+def run_comment_with_paged_notes(monkeypatch, second_page):
+    for name, value in {
+        "ALLURE_HISTORY_COMMENT_MR": "true", "CI_MERGE_REQUEST_IID": "11",
+        "CI_PROJECT_ID": "9", "CI_API_V4_URL": "https://gitlab.test/api/v4",
+        "ALLURE_HISTORY_TOKEN": "test-token",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(gitlab_adapter, "report_url", lambda: "https://reports.test/")
+    monkeypatch.setattr(gitlab_adapter, "summary_path", lambda: Path("absent.json"))
+    writes = []
+
+    def request(method, url, token, **kwargs):
+        if method != "GET":
+            writes.append((method, url.rsplit("/", 1)[-1]))
+            return 200, {}
+        if url.endswith("/user"):
+            return 200, {"id": 42}
+        if "page=2" in url:
+            return second_page
+        assert "page=3" not in url
+        foreign = {"id": 500, "author": {"id": 7}, "body": "[Allure report](old)"}
+        return 200, [foreign] + [{"id": i, "body": "Review"} for i in range(99)]
+
+    monkeypatch.setattr(gitlab_adapter, "gitlab_api_request", request)
+    gitlab_adapter.comment_mr()
+    return writes
+
+
+def test_comment_updates_own_note_after_a_full_page_of_newer_notes(monkeypatch):
+    note = {"id": 12, "author": {"id": 42}, "body": "[Allure report](old)"}
+    assert run_comment_with_paged_notes(monkeypatch, (200, [note])) == [("PUT", "12")]
+
+
+def test_comment_skips_creation_when_a_later_page_is_unavailable(monkeypatch):
+    assert run_comment_with_paged_notes(monkeypatch, (503, None)) == []
+
+
+def test_comment_creates_one_note_after_checking_the_last_page(monkeypatch):
+    assert run_comment_with_paged_notes(monkeypatch, (200, [])) == [("POST", "notes")]
