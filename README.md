@@ -321,7 +321,10 @@ allure-history-s3 rollback --plan allure-navigation/plan.json
 
 Publication validates all listed keys and ETags, including unchanged indexes and
 cached pointers, then uses conditional writes for only the planned HTML and
-latest-report pointers. Each successful operation is recorded locally. A shared
+latest-report pointers. During publication and rollback, keep the progress file
+(`plan.*.jsonl`) alongside `plan.json`. An interrupted run uses a version 3 plan.
+Use the same tool version for rollback so it can read the journal. A successful
+run saves the final state in a version 2 plan and removes the progress file. A shared
 prefix lock serialises publishers, including different CI jobs/projects using that scope.
 Changed sources require a new preview; conflicts are never overwritten blindly.
 New HTML uses `text/html; charset=utf-8` and `Cache-Control: no-cache`.

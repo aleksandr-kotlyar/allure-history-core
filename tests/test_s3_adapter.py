@@ -386,3 +386,93 @@ def test_legacy_plan_can_only_be_used_for_rollback(tmp_path, store):
     s3.save_plan(path, dict(published, version=1))
     s3.apply_plan(path, store, rollback=True)
     assert store.objects == before
+
+
+def test_publication_checkpoints_the_plan_only_at_state_changes(tmp_path, store, monkeypatch):
+    path = prepare(tmp_path, store)
+    states = []
+    save = s3.save_plan
+
+    def track_save(path, plan):
+        states.append(plan["state"])
+        save(path, plan)
+
+    monkeypatch.setattr(s3, "save_plan", track_save)
+    s3.apply_plan(path, store)
+    published = s3.load_plan(path)
+    assert len(published["operations"]) > 2
+    assert all(op["attempted"] and op["published_etag"] for op in published["operations"])
+    s3.apply_plan(path, store, rollback=True)
+    assert all(op["rolled_back"] for op in s3.load_plan(path)["operations"])
+    assert states == ["publishing", "published", "rolling-back", "rolled-back"]
+
+
+def test_rollback_replays_complete_records_after_an_interrupted_write(tmp_path, store):
+    before = deepcopy(store.objects)
+    path = prepare(tmp_path, store)
+    plan = s3.load_plan(path)
+    store.fail_key = "archive/" + plan["operations"][2]["key"]
+    store.fail_after_write = True
+    with pytest.raises(RuntimeError):
+        s3.apply_plan(path, store)
+    progress, = path.parent.glob("plan.*.jsonl")
+    assert progress.is_file()
+    assert json.loads(path.read_text())["version"] == 3
+    with progress.open("ab") as stream:
+        stream.write(b'[2,"published_')
+    recovered = s3.load_plan(path)
+    assert recovered["operations"][2]["attempted"]
+    assert recovered["operations"][1]["published_etag"]
+    s3.apply_plan(path, store, rollback=True)
+    assert store.objects == before
+    assert not progress.exists()
+    assert s3.load_plan(path)["version"] == 2
+
+
+def test_missing_progress_cannot_silently_skip_rollback(tmp_path, store):
+    path = prepare(tmp_path, store)
+    store.fail_key = "archive/" + s3.load_plan(path)["operations"][1]["key"]
+    with pytest.raises(RuntimeError, match="synthetic"):
+        s3.apply_plan(path, store)
+    progress, = path.parent.glob("plan.*.jsonl")
+    progress.unlink()
+    with pytest.raises(FileNotFoundError):
+        s3.apply_plan(path, store, rollback=True)
+
+
+def test_interrupted_rollback_resumes_with_completed_operations(tmp_path, store, monkeypatch):
+    before = deepcopy(store.objects)
+    path = prepare(tmp_path, store)
+    s3.apply_plan(path, store)
+    delete = store.delete_object
+    deleted = []
+
+    def interrupted_delete(**kwargs):
+        if not kwargs["Key"].endswith(s3.LOCK_NAME):
+            if deleted:
+                raise RuntimeError("interrupted rollback")
+            deleted.append(kwargs["Key"])
+        return delete(**kwargs)
+
+    monkeypatch.setattr(store, "delete_object", interrupted_delete)
+    with pytest.raises(RuntimeError, match="interrupted rollback"):
+        s3.apply_plan(path, store, rollback=True)
+    assert any(op.get("rolled_back") for op in s3.load_plan(path)["operations"])
+    monkeypatch.setattr(store, "delete_object", delete)
+    s3.apply_plan(path, store, rollback=True)
+    assert store.objects == before
+    assert not list(path.parent.glob("plan.*.jsonl"))
+
+
+def test_progress_records_cannot_replace_operation_keys(tmp_path, store):
+    path = prepare(tmp_path, store)
+    store.fail_key = "archive/" + s3.load_plan(path)["operations"][1]["key"]
+    with pytest.raises(RuntimeError, match="synthetic"):
+        s3.apply_plan(path, store)
+    progress, = path.parent.glob("plan.*.jsonl")
+    with progress.open("a", encoding="utf-8") as stream:
+        print(json.dumps([0, "key", "other/index.html"]), file=stream)
+    before = deepcopy(store.objects)
+    with pytest.raises(ValueError, match="Invalid navigation progress"):
+        s3.apply_plan(path, store, rollback=True)
+    assert store.objects == before

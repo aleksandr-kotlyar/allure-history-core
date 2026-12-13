@@ -193,9 +193,58 @@ def prepare(args, client) -> Path:
     return path
 
 
+def progress_path(path: Path, plan: dict) -> Path:
+    identifier = plan["progress_id"]
+    if (not isinstance(identifier, str) or len(identifier) != 32
+            or any(char not in "0123456789abcdef" for char in identifier)):
+        raise ValueError("Invalid progress identifier")
+    return path.with_suffix(f".{identifier}.jsonl")
+
+
+def replay_progress(path: Path, plan: dict) -> None:
+    operations = plan["operations"]
+    with progress_path(path, plan).open("rb") as stream:
+        for line in stream:
+            # An interrupted append cannot have triggered the next S3 request.
+            if not line.endswith(b"\n"):
+                break
+            index, field, value = json.loads(line)
+            if (type(index) is not int or not 0 <= index < len(operations)
+                    or not ((field in ("attempted", "rolled_back") and value is True)
+                            or (field == "published_etag" and isinstance(value, str) and value))):
+                raise ValueError("Invalid navigation progress record")
+            operations[index][field] = value
+
+
+@contextmanager
+def track_progress(path: Path, plan: dict):
+    previous = progress_path(path, plan) if plan["version"] == 3 else None
+    # Older readers must reject an incomplete checkpoint instead of skipping its journal.
+    plan["version"] = 3
+    plan["progress_id"] = uuid4().hex
+    journal = progress_path(path, plan)
+    with journal.open("xb") as stream:
+        save_plan(path, plan)
+        if previous is not None:
+            previous.unlink()
+
+        def record(index: int, field: str, value):
+            stream.write((json.dumps([index, field, value]) + "\n").encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+            plan["operations"][index][field] = value
+
+        yield record
+
+    plan["version"] = 2
+    del plan["progress_id"]
+    save_plan(path, plan)
+    journal.unlink()
+
+
 def load_plan(path: Path) -> dict:
     plan = json.loads(path.read_text(encoding="utf-8"))
-    if plan.get("version") not in (1, 2):
+    if plan.get("version") not in (1, 2, 3):
         raise ValueError("Unsupported plan version")
     storage_location(plan["s3_uri"])
     reports = set(plan["reports"])
@@ -212,6 +261,10 @@ def load_plan(path: Path) -> dict:
                 file = (path.parent / directory / key).resolve()
                 if not file.is_relative_to(path.parent.resolve()) or sha256(file.read_bytes()).hexdigest() != expected:
                     raise ValueError(f"Plan file changed: {directory}/{key}")
+    if plan["version"] == 3:
+        if plan["state"] not in ("publishing", "rolling-back") or "progress_id" not in plan:
+            raise ValueError("Missing or invalid progress checkpoint")
+        replay_progress(path, plan)
     return plan
 
 
@@ -273,34 +326,32 @@ def apply_plan(path: Path, client, *, rollback: bool = False) -> None:
                     raise RuntimeError("Navigation changed; create a new plan")
         targets = rollback_targets(plan, client, bucket, prefix, objects) if rollback else {}
         plan["state"] = "rolling-back" if rollback else "publishing"
-        save_plan(path, plan)
-        for entry in reversed(plan["operations"]) if rollback else plan["operations"]:
-            key = entry["key"]
-            if rollback:
-                if key not in targets:
-                    continue
-                if targets[key] is None:
-                    entry["rolled_back"] = True
-                    save_plan(path, plan)
-                    continue
-                if entry["previous"]:
-                    client.put_object(Bucket=bucket, Key=prefix + key,
-                                      Body=(path.parent / "backup" / key).read_bytes(),
-                                      IfMatch=targets[key], **entry["previous"]["headers"])
+        with track_progress(path, plan) as record:
+            indices = range(len(plan["operations"]))
+            for index in reversed(indices) if rollback else indices:
+                entry = plan["operations"][index]
+                key = entry["key"]
+                if rollback:
+                    if key not in targets:
+                        continue
+                    if targets[key] is None:
+                        record(index, "rolled_back", True)
+                        continue
+                    if entry["previous"]:
+                        client.put_object(Bucket=bucket, Key=prefix + key,
+                                          Body=(path.parent / "backup" / key).read_bytes(),
+                                          IfMatch=targets[key], **entry["previous"]["headers"])
+                    else:
+                        client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=targets[key])
+                    record(index, "rolled_back", True)
                 else:
-                    client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=targets[key])
-                entry["rolled_back"] = True
-            else:
-                entry["attempted"] = True
-                save_plan(path, plan)
-                condition = {"IfMatch": entry["previous"]["etag"]} if entry["previous"] else {"IfNoneMatch": "*"}
-                response = client.put_object(Bucket=bucket, Key=prefix + key,
-                                             Body=(path.parent / "public" / key).read_bytes(),
-                                             **navigation_headers(key), **condition)
-                entry["published_etag"] = response["ETag"]
-            save_plan(path, plan)
-        plan["state"] = "rolled-back" if rollback else "published"
-        save_plan(path, plan)
+                    record(index, "attempted", True)
+                    condition = {"IfMatch": entry["previous"]["etag"]} if entry["previous"] else {"IfNoneMatch": "*"}
+                    response = client.put_object(Bucket=bucket, Key=prefix + key,
+                                                 Body=(path.parent / "public" / key).read_bytes(),
+                                                 **navigation_headers(key), **condition)
+                    record(index, "published_etag", response["ETag"])
+            plan["state"] = "rolled-back" if rollback else "published"
     print(f"Navigation {plan['state']}: {path}")
 
 
