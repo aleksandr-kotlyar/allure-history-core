@@ -20,6 +20,30 @@ from smoke_public_pages import (
 )
 
 
+def load_summary_statistic(path: Path) -> dict[str, int]:
+    keys = ("passed", "failed", "broken", "skipped", "unknown", "total")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        statistic = data["statistic"]
+        if not isinstance(statistic, dict):
+            raise ValueError("Invalid report statistics")
+        counts = {key: int(statistic.get(key, 0)) for key in keys}
+        if any(value < 0 for value in counts.values()):
+            raise ValueError("Negative report count")
+        if not counts["total"]:
+            counts["total"] = sum(counts.values())
+        return counts
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return dict.fromkeys(keys, 0)
+
+
+def comment_status(statistic: dict[str, int]) -> str:
+    from generate_index import summary_status
+
+    status = summary_status(statistic, statistic["total"])
+    return "NO RESULTS" if status == "no tests" else status.upper()
+
+
 def slug(value: str) -> str:
     result = []
     previous_dash = False

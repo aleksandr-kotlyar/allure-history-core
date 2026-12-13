@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
-from allure_history import slug, utc_timestamp
+from allure_history import comment_status, load_summary_statistic, slug, utc_timestamp
 from pages_publish import copy_public_tree, push_pages
 from report_paths import public_report_url, report_group_path
 
@@ -400,37 +400,6 @@ def summary_path() -> Path:
     return public_dir_path() / group / report_dir_name() / "widgets" / "summary.json"
 
 
-def load_summary_statistic(path: Path) -> dict[str, int]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        statistic = data.get("statistic", {})
-        passed = int(statistic.get("passed", 0))
-        failed = int(statistic.get("failed", 0))
-        broken = int(statistic.get("broken", 0))
-        skipped = int(statistic.get("skipped", 0))
-        unknown = int(statistic.get("unknown", 0))
-        total = int(statistic.get("total", 0))
-        if total == 0:
-            total = passed + failed + broken + skipped + unknown
-        return {
-            "passed": passed,
-            "failed": failed,
-            "broken": broken,
-            "skipped": skipped,
-            "unknown": unknown,
-            "total": total,
-        }
-    except (OSError, ValueError, KeyError, TypeError):
-        return {
-            "passed": 0,
-            "failed": 0,
-            "broken": 0,
-            "skipped": 0,
-            "unknown": 0,
-            "total": 0,
-        }
-
-
 def render_comment_body(url: str, statistic: dict[str, int]) -> str:
     failed = statistic["failed"]
     broken = statistic["broken"]
@@ -445,6 +414,14 @@ def render_comment_body(url: str, statistic: dict[str, int]) -> str:
             "> **FAILED** - "
             f"[Allure report {total_issues} issues]({categories_url}) "
             f"(failed {failed}, broken {broken}) - {total} total"
+        )
+
+    status = comment_status(statistic)
+    if status != "PASSED":
+        return (
+            f"{PR_MARKER}\n"
+            "> [!NOTE]\n"
+            f"> **{status}** - [Allure report]({url}) - {total} total"
         )
 
     return (

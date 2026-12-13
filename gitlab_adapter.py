@@ -11,7 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from allure_history import utc_timestamp
+from allure_history import comment_status, load_summary_statistic, utc_timestamp
 from pages_publish import copy_public_tree, push_pages
 from report_paths import public_report_url, report_group_path
 
@@ -189,12 +189,23 @@ def ensure_results_present() -> None:
     )
 
 
-def report_url() -> str:
+def output_data() -> dict[str, object]:
     try:
         data = json.loads(output_file_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        data = None
-    if isinstance(data, dict) and isinstance(data.get("report_url"), str) and data["report_url"]:
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def summary_path() -> Path:
+    snapshot = output_data().get("snapshot_dir")
+    report = Path(snapshot) if isinstance(snapshot, str) and snapshot else Path(report_dir_name())
+    return report / "widgets" / "summary.json"
+
+
+def report_url() -> str:
+    data = output_data()
+    if isinstance(data.get("report_url"), str) and data["report_url"]:
         return data["report_url"]
     return public_report_url(
         require_env("CI_PAGES_URL"),
@@ -407,37 +418,6 @@ def commit_pages() -> bool:
     return True
 
 
-def load_summary_statistic(summary_path: Path) -> dict[str, int]:
-    try:
-        data = json.loads(summary_path.read_text(encoding="utf-8"))
-        statistic = data.get("statistic", {})
-        passed = int(statistic.get("passed", 0))
-        failed = int(statistic.get("failed", 0))
-        broken = int(statistic.get("broken", 0))
-        skipped = int(statistic.get("skipped", 0))
-        unknown = int(statistic.get("unknown", 0))
-        total = int(statistic.get("total", 0))
-        if total == 0:
-            total = passed + failed + broken + skipped + unknown
-        return {
-            "passed": passed,
-            "failed": failed,
-            "broken": broken,
-            "skipped": skipped,
-            "unknown": unknown,
-            "total": total,
-        }
-    except (OSError, ValueError, KeyError, TypeError):
-        return {
-            "passed": 0,
-            "failed": 0,
-            "broken": 0,
-            "skipped": 0,
-            "unknown": 0,
-            "total": 0,
-        }
-
-
 def render_comment_body(url: str, statistic: dict[str, int]) -> str:
     failed = statistic["failed"]
     broken = statistic["broken"]
@@ -451,6 +431,13 @@ def render_comment_body(url: str, statistic: dict[str, int]) -> str:
             "> \U0001f534 **FAILED** \u00b7 "
             f"[Allure report {total_issues} issues]({categories_url}) "
             f"(failed {failed}, broken {broken}) \u00b7 {total} total"
+        )
+
+    status = comment_status(statistic)
+    if status != "PASSED":
+        return (
+            "> [!NOTE]\n"
+            f"> **{status}** - [Allure report]({url}) - {total} total"
         )
 
     return (
@@ -552,7 +539,7 @@ def comment_mr() -> None:
         )
         return
 
-    statistic = load_summary_statistic(Path(report_dir_name()) / "widgets" / "summary.json")
+    statistic = load_summary_statistic(summary_path())
     body = render_comment_body(report_url(), statistic)
 
     user_status, user_data = gitlab_api_request(
