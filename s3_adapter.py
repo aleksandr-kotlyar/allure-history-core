@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
+import subprocess
 import sys
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -457,6 +458,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             apply_plan(args.plan.resolve(), client, rollback=args.command == "rollback")
         return 0
+    except subprocess.CalledProcessError as error:
+        print(f"{error.cmd[0]} exited with status {error.returncode}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError, BotoCoreError, ClientError) as error:
         print(f"allure-history-s3: {error}", file=sys.stderr)
         return 1

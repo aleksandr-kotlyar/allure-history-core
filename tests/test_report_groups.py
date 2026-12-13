@@ -204,3 +204,38 @@ def test_adapters_pass_group_path_and_use_it_in_report_links(tmp_path, monkeypat
     assert adapter.report_url() == "https://reports.test/prefix/dev/project/browser%20name/job_123/"
     if adapter is github_adapter:
         assert adapter.summary_path() == Path("pages-worktree/public/dev/project/browser name/job_123/widgets/summary.json")
+
+
+@pytest.mark.parametrize("summary", [None, "invalid", '{"statistic":{"total":0}}'])
+def test_empty_generated_report_preserves_previous_snapshot_and_history(tmp_path, monkeypatch, summary):
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "test-result.json").write_text("{}")
+    group = tmp_path / "public/team"
+    (group / "job_1").mkdir(parents=True)
+    (group / "job_1/index.html").write_text("previous")
+    (group / "history").mkdir()
+    (group / "history/history.json").write_text("{}")
+
+    def generate(command, **kwargs):
+        output = Path(command[4])
+        (output / "widgets").mkdir(parents=True)
+        (output / "index.html").write_text("empty")
+        if summary is not None:
+            (output / "widgets/summary.json").write_text(summary)
+
+    monkeypatch.setattr(allure_history.subprocess, "run", generate)
+    assert allure_history.main(build_args(tmp_path, "team", "1")) == 1
+    assert (group / "job_1/index.html").read_text() == "previous"
+    assert (group / "history/history.json").read_text() == "{}"
+    assert not (tmp_path / "output.json").exists()
+
+
+def test_executor_and_history_alone_are_not_test_results(tmp_path, monkeypatch):
+    results = tmp_path / "results"
+    (results / "history").mkdir(parents=True)
+    (results / "executor.json").write_text("{}")
+    monkeypatch.setattr(allure_history.subprocess, "run", lambda *a, **k: pytest.fail("Allure invoked"))
+    assert allure_history.main(build_args(tmp_path, "team", "1")) == 1
+    assert (results / "history").is_dir()
+    assert not (tmp_path / "public").exists()

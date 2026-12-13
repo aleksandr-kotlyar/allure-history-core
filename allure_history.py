@@ -155,7 +155,7 @@ def build_report(args: argparse.Namespace) -> int:
 
     validate_retention(args.reports_to_keep)
     configure_branding(args)
-    from generate_index import is_indexable_folder
+    from generate_index import is_indexable_folder, read_report_summary
 
     group_path = report_group_path(args.group_path, args.environment, args.branch)
     report_id = path_segment(args.report_id, "--report-id")
@@ -174,7 +174,9 @@ def build_report(args: argparse.Namespace) -> int:
         if current.is_symlink() or (current.exists() and not is_indexable_folder(current)):
             raise ValueError(f"Report group must use directories outside existing reports: {current}")
 
-    if not results_dir.is_dir() or not any(results_dir.iterdir()):
+    if not results_dir.is_dir() or not any(
+        entry.name not in {"executor.json", "history"} for entry in results_dir.iterdir()
+    ):
         raise RuntimeError(
             "Missing Allure results. The results directory must contain test output."
         )
@@ -214,6 +216,10 @@ def build_report(args: argparse.Namespace) -> int:
         ],
         check=True,
     )
+
+    summary = read_report_summary(generated_report_dir)
+    if not (generated_report_dir / "index.html").is_file() or not summary or summary.total < 1:
+        raise RuntimeError("Allure must generate an index and a valid summary with at least one test")
 
     snapshot_dir = group_dir / report_name
     modified_at = args.modified_at or utc_timestamp()

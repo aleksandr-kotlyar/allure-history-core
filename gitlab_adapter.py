@@ -701,6 +701,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(sys.argv[1:] if argv is None else argv)
     try:
         args.handler(args)
+    except subprocess.CalledProcessError as error:
+        print(f"{error.cmd[0]} exited with status {error.returncode}", file=sys.stderr)
+        return 1
     except RuntimeError as error:
         print(str(error), file=sys.stderr)
         return 1

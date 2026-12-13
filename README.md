@@ -62,7 +62,8 @@ The `build-report` command expects an existing or empty public storage tree. It:
 1. Restores `{public}/{environment}/{branch}/history` into the Allure results.
 2. Writes `executor.json`.
 3. Runs `allure generate`.
-4. Stores an immutable `job_{report-id}` snapshot.
+4. Stores the `job_{report-id}` snapshot after checking the generated index and
+   confirming that the summary contains at least one test.
 5. Refreshes branch history and `.modified_at` metadata.
 6. Prunes old snapshots and regenerates navigation indexes and `latest/`.
 
