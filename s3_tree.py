@@ -105,6 +105,17 @@ class SparseTree:
         self.metadata_etags[key] = response["ETag"]
         return data
 
+    def has_entry_page(self, folder: Path) -> bool:
+        key = self.key(folder, gui.INDEX_FILENAME)
+        try:
+            response = self.client.head_object(Bucket=self.bucket, Key=key)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+                return False
+            raise
+        self.metadata_etags[key] = response["ETag"]
+        return True
+
     def restore_cached(self, folder: Path) -> bool:
         data = self.read_metadata(self.key(folder, gui.NAVIGATION_METADATA_FILENAME))
         if data is None:
@@ -125,6 +136,8 @@ class SparseTree:
             path = Path(relative_key(latest["path"]))
             if any(part in gui.HIDDEN_INDEX_ENTRIES for part in path.parts):
                 raise ValueError(f"Invalid latest report path in S3 navigation metadata: {folder}")
+            if path.name.startswith("job_") and not self.has_entry_page(folder / path):
+                return False
             report = local / path
             (report / "widgets").mkdir(parents=True, exist_ok=True)
             (report / gui.INDEX_FILENAME).touch()
@@ -171,6 +184,10 @@ class SparseTree:
                 (local / gui.MODIFIED_AT_FILENAME).write_text(files[gui.INDEX_FILENAME]["LastModified"].isoformat())
             return
 
+        # Prefixes appear as soon as the first asset lands. The entry page
+        # is uploaded last and marks completion of a new snapshot.
+        folders = {name for name in folders
+                   if not name.startswith("job_") or self.has_entry_page(folder / name)}
         if folder == self.group:
             jobs = sorted({name for name in folders if name.startswith("job_")} | {self.report_name},
                           key=lambda name: (retention_id(Path(name)), name))

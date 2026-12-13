@@ -342,3 +342,27 @@ def test_global_gui_refresh_is_explicit_and_can_be_rolled_back(publication, monk
             assert client.objects[key] == item
     s3.apply_plan(Path("gui-refresh/plan.json").resolve(), client, rollback=True)
     assert client.objects == before
+
+
+def test_incomplete_upload_is_hidden_from_navigation_and_retention(publication):
+    args, client, _, _ = publication
+    for group in (ROOT, "archive/other/main"):
+        client.add(f"{group}/job_999/widgets/summary.json", b"{}")
+        client.add(f"{group}/job_999/.modified_at", b"2099-01-01T00:00:00Z")
+    s3.publish_job(args, client)
+    assert b"job_999" not in client.objects[f"{ROOT}/index.html"]["body"]
+    assert b"../job_3/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
+    pointer = client.objects["archive/other/" + gui.NAVIGATION_METADATA_FILENAME]
+    assert json.loads(pointer["body"])["latest"]["path"] == "main/job_50"
+    for group in (ROOT, "archive/other/main"):
+        assert f"{group}/job_999/widgets/summary.json" in client.objects
+
+
+def test_retry_cleans_only_its_own_incomplete_upload(publication):
+    args, client, _, _ = publication
+    for number in (3, 4):
+        client.add(f"{ROOT}/job_{number}/data/obsolete.txt", b"interrupted upload")
+    s3.publish_job(args, client)
+    assert f"{ROOT}/job_3/index.html" in client.objects
+    assert f"{ROOT}/job_3/data/obsolete.txt" not in client.objects
+    assert f"{ROOT}/job_4/data/obsolete.txt" in client.objects

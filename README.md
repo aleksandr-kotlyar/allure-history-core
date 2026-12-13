@@ -217,7 +217,8 @@ addressing-style configuration use the standard boto3 chain.
 
 S3 publication is atomic per object, not per report tree. A failed transfer can
 leave partial new report files; old report retention and history are not advanced
-when snapshot upload fails. A failed job can be rerun with the same snapshot ID
+when snapshot upload fails. Until its entry page is present, a new job prefix
+is excluded from navigation and retention. A failed job can be retried with the same ID
 in a clean local workspace. Keep snapshot IDs unique across jobs/projects sharing
 a group. Stop other publishers before inspecting a lock left by a killed job.
 The navigation rollback command below restores navigation only, not report data

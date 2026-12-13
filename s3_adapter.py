@@ -117,6 +117,9 @@ def materialize(client, bucket: str, prefix: str, objects: dict, source: Path) -
     # Keep empty neighbouring navigation groups, without traversing report internals.
     for key in objects:
         path = PurePosixPath(key)
+        if any(parent.name.startswith("job_") and (parent / gui.INDEX_FILENAME).as_posix() not in objects
+               for parent in path.parents):
+            continue
         if any(parent.as_posix() in report_paths for parent in path.parents):
             continue
         if path.name == gui.INDEX_FILENAME:

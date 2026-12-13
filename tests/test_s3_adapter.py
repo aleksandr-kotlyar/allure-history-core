@@ -126,6 +126,14 @@ def prepare(tmp_path, store):
                                          output_dir=str(tmp_path / "plan"), public_title="QA reports"), store)
 
 
+def test_partial_history_does_not_create_a_report_in_preview(tmp_path, store):
+    store.add("archive/dev/another-project/feature/job_999/history/history.json", b"{}")
+    path = prepare(tmp_path, store)
+    group = path.parent / "public/dev/another-project/feature"
+    assert "job_999" not in (group / "index.html").read_text()
+    assert "job_123/" in (group / "latest/index.html").read_text()
+
+
 def test_preview_reads_only_metadata_and_replaced_indexes_and_never_writes(tmp_path, store):
     before = deepcopy(store.objects)
     plan_path = prepare(tmp_path, store)
