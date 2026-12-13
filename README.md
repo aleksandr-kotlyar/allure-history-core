@@ -17,7 +17,7 @@ deploying Pages.
 | [allure-history-github](https://github.com/aleksandr-kotlyar/allure-history-github) | GitHub Actions, GitHub Pages, and pull request integration. |
 
 Core development, issues, merge requests, and releases are maintained on GitLab.
-The core's GitHub mirror is updated manually after changes are merged and validated.
+GitLab CI syncs the default branch and the original release tag to GitHub on each release.
 
 ## CLI
 
@@ -371,30 +371,40 @@ Core version. Component `2026.5.7` and Action `2026.5.2` both require the
 digest of `2026.5.0`, even if an adapter ships the following year.
 
 1. Check the next version in `check-core-version`. Add its own section to
-   `CHANGELOG.md` before tagging the tested commit on GitLab.
+   `CHANGELOG.md` before creating a protected tag on a reviewed
+   commit from `master` in GitLab.
 2. The tag pipeline checks the version, tests the code and smoke-tests the
    image. It promotes that exact manifest from `build-<pipeline ID>` to the
    version tag and records the image, digest and commit in the GitLab release.
    Branch builds stop after testing.
 3. After publication, `notify-component` proposes the released digest. Retry
    the trigger or run `check-core-image` on component master to catch up.
-4. The same Git tag on the same commit in the Core GitHub repository copies
-   the published manifest to GHCR and checks its digest. The Action can
-   adopt it after this step. Both registries must allow public pulls.
+4. In parallel with `notify-component`, [`sync-github`](#github-sync) pushes the
+   default branch and the original tag to GitHub. GitHub Actions verifies the
+   release commit, copies the published manifest to GHCR and checks its digest.
+   The Action can adopt it after this step. Both registries must allow public pulls.
 
 A component release triggers `tag-component-image` in Core. It verifies the
 published commit and the pins in all templates before adding `gitlab-<version>`.
 The Action uses `github-<version>` in GHCR. Aliases never require a rebuild.
 Keep version and adapter tags in the registry cleanup policy.
 
-## Manual GitHub Sync
+## GitHub sync
 
-Use a GitLab checkout with an explicit GitHub remote:
+After `publish-core-release`, `sync-github` pushes the current GitLab default branch and the
+original tag together. If `master` has advanced, the tag still points to the
+release commit. A conflicting tag or divergent GitHub branch blocks both
+updates. Retry `sync-github` after resolving the conflict. If the GitHub
+workflow fails, rerun it in GitHub Actions. Pushing an unchanged tag does not
+trigger a new build.
 
-```bash
-git clone --origin gitlab git@gitlab.com:aleksandr-kotlyar/allure-history-core.git
-cd allure-history-core
-git remote add github git@github.com:aleksandr-kotlyar/allure-history-core.git
-git fetch gitlab --tags
-git push github refs/remotes/gitlab/master:refs/heads/master
-```
+### One-time setup
+
+1. Protect release tags (for example, `20*`) in GitLab and allow only Maintainers
+   to create them. Only tag commits that contain this pipeline.
+2. Add a dedicated SSH deploy key with write access to the GitHub mirror.
+3. Save its private key with a trailing newline as a protected GitLab CI/CD
+   **File** variable named `GITHUB_DEPLOY_KEY`, scoped to `github-sync`.
+4. Copy the full `github.com` Ed25519 line from [GitHub's SSH host keys](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
+   Encode it as single-line Base64 and save it as `GITHUB_KNOWN_HOSTS_B64`
+   in GitLab (protected, masked and hidden, scoped to `github-sync`).

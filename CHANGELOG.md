@@ -21,8 +21,9 @@
 ### Changed
 
 - Core versions use `YYYY.CORE.0`. GitLab publishes the tested manifest and
-  records its digest before suggesting an update to the component. The matching
-  GitHub tag copies the same manifest to GHCR.
+  records its digest before suggesting an update to the component and syncing
+  the default branch and release tag to GitHub. GitHub Actions copies the same
+  manifest to GHCR.
 
 ## 2026.4.1 (2026-10-26)
 
