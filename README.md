@@ -369,8 +369,12 @@ pipeline copies that image to
 `registry.gitlab.com/aleksandr-kotlyar/allure-history-core:<version>` using the
 existing GitLab CI registry credentials. It does not rebuild the runtime.
 Keep the GHCR package public so consumers and forks can pull without credentials.
-For branch validation, the manual GitLab mirror job copies the corresponding
-`sha-<commit>` image after that commit's GitHub CI succeeds.
+
+On a push to the default branch, GitLab runs the tests, builds the Core image
+and runs `scripts/smoke-runtime.sh` against that image. Only a successful run
+pushes `registry.gitlab.com/aleksandr-kotlyar/allure-history-core:sha-<commit>`.
+Branch pipelines that change the image build or smoke check run the same checks
+without pushing. The `sha-` prefix is reserved for these tested builds.
 
 Adapters pin a tested core release independently of their own release version.
 The `2026.4.1` image includes checksum-verified `s5cmd` for S3-compatible
