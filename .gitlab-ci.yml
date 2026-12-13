@@ -6,6 +6,7 @@ test:
   image: python:3.14.5-alpine
   stage: test
   script:
+    - apk add --no-cache git
     - pip install --no-cache-dir -r requirements.txt
     - pytest -q
 

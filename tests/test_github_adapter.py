@@ -230,8 +230,8 @@ def run_publish_pages_worktree(
             return SimpleNamespace(returncode=1)
         if len(args) >= 3 and args[2] == "ls-remote":
             return SimpleNamespace(returncode=0 if remote_branch_exists else 2)
-        if len(args) >= 3 and args[2] == "pull":
-            calls.append("pull")
+        if len(args) >= 3 and args[2] == "fetch":
+            calls.append("fetch")
             return SimpleNamespace(returncode=0)
         if len(args) >= 3 and args[2] == "push":
             calls.append("push")
@@ -273,11 +273,11 @@ def test_publish_pages_worktree_retries_after_racing_updates(tmp_path, monkeypat
 
     assert result == 0
     assert calls == [
-        "pull",
+        "fetch",
         "push",
-        "pull",
+        "fetch",
         "push",
-        "pull",
+        "fetch",
         "push",
     ]
     assert (tmp_path / "public" / "index.html").read_text(encoding="utf-8") == "report"
@@ -288,7 +288,7 @@ def test_publish_pages_worktree_retries_after_racing_updates(tmp_path, monkeypat
     assert sum(command.endswith("push origin HEAD:gh-pages") for command in commands) == 3
 
 
-def test_publish_pages_worktree_skips_pull_for_first_push(tmp_path, monkeypatch):
+def test_publish_pages_worktree_skips_fetch_for_first_push(tmp_path, monkeypatch):
     result, calls, _ = run_publish_pages_worktree(
         tmp_path,
         monkeypatch,
@@ -408,3 +408,40 @@ def test_comment_pr_reports_creation_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(github_adapter, "github_api_request", lambda method, *args, **kwargs: (200, []) if method == "GET" else (403, {}))
 
     assert github_adapter.main(["comment-pr"]) == 1
+
+
+def test_concurrent_pages_jobs_rebuild_the_index_from_the_winning_push(tmp_path, monkeypatch):
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    remote = tmp_path / "remote.git"
+    git("init", "--bare", str(remote))
+    monkeypatch.setenv("PAGES_BRANCH", "gh-pages")
+
+    def build():
+        public = github_adapter.PAGES_PUBLIC_DIR
+        public.mkdir(exist_ok=True)
+        (public / job).mkdir()
+        (public / job / "index.html").write_text(job)
+        jobs = sorted(path.name for path in public.glob("job_*"))
+        (public / "index.html").write_text(",".join(jobs), encoding="utf-8")
+
+    monkeypatch.setattr(github_adapter, "build_report", build)
+    for job in ("job_1", "job_2"):
+        root = tmp_path / job
+        root.mkdir()
+        monkeypatch.chdir(root)
+        git("init", "pages-worktree")
+        git("-C", "pages-worktree", "remote", "add", "origin", str(remote))
+        build()
+
+    for job in ("job_1", "job_2"):
+        monkeypatch.chdir(tmp_path / job)
+        monkeypatch.setenv("GITHUB_RUN_ID", job[-1])
+        github_adapter.publish_pages_worktree()
+
+    assert git("--git-dir", str(remote), "show", "gh-pages:public/index.html") == "job_1,job_2"
+    assert (tmp_path / "job_2/public/job_1/index.html").read_text() == "job_1"
+    assert (tmp_path / "job_2/public/job_2/index.html").read_text() == "job_2"

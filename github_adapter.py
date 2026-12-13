@@ -12,6 +12,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 from allure_history import slug, utc_timestamp
+from pages_publish import push_pages
 from report_paths import public_report_url, report_group_path
 
 
@@ -340,6 +341,14 @@ def publish_pages_worktree() -> None:
         "41898282+github-actions[bot]@users.noreply.github.com",
     )
 
+    push_pages(
+        PAGES_WORKTREE, branch, git, commit_pages, build_report,
+        pause=lambda: run_command(["sleep", "2"]),
+    )
+    copy_public_dir()
+
+
+def commit_pages() -> bool:
     git("-C", str(PAGES_WORKTREE), "add", "public")
 
     diff_result = git(
@@ -352,8 +361,9 @@ def publish_pages_worktree() -> None:
     )
     if diff_result.returncode == 0:
         print("No Pages changes to publish.")
-        copy_public_dir()
-        return
+        return False
+    if diff_result.returncode != 1:
+        raise RuntimeError("Failed to check staged Pages changes.")
 
     git(
         "-C",
@@ -362,46 +372,7 @@ def publish_pages_worktree() -> None:
         "-m",
         f"Publish Allure report for run {require_env('GITHUB_RUN_ID')} [skip ci]",
     )
-
-    max_attempts = 3
-    for attempt in range(1, max_attempts + 1):
-        remote_result = git(
-            "-C",
-            str(PAGES_WORKTREE),
-            "ls-remote",
-            "--exit-code",
-            "--heads",
-            "origin",
-            f"refs/heads/{branch}",
-            check=False,
-        )
-
-        if remote_result.returncode == 0:
-            git("-C", str(PAGES_WORKTREE), "pull", "--rebase", "origin", branch)
-        elif remote_result.returncode != 2:
-            raise RuntimeError(f"Failed to check remote storage branch '{branch}'.")
-
-        push_result = git(
-            "-C",
-            str(PAGES_WORKTREE),
-            "push",
-            "origin",
-            f"HEAD:{branch}",
-            check=False,
-        )
-        if push_result.returncode == 0:
-            copy_public_dir()
-            return
-
-        if attempt == max_attempts:
-            raise RuntimeError(
-                f"Failed to push Pages content after {max_attempts} attempts."
-            )
-
-        print(
-            f"Pages push attempt {attempt}/{max_attempts} failed; retrying after rebase."
-        )
-        run_command(["sleep", "2"])
+    return True
 
 
 def output_data() -> dict[str, object]:

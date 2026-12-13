@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from allure_history import utc_timestamp
+from pages_publish import push_pages
 from report_paths import public_report_url, report_group_path
 
 
@@ -368,6 +369,15 @@ def publish_pages_worktree() -> None:
         ),
     )
 
+    push_pages(
+        PAGES_WORKTREE, branch, git, commit_pages, build_report,
+        pause=lambda: run_command(["sleep", "2"]),
+        push_options=("-o", "ci.skip"),
+    )
+    copy_public_dir()
+
+
+def commit_pages() -> bool:
     pages_ci = PAGES_WORKTREE / ".gitlab-ci.yml"
     if pages_ci.exists():
         pages_ci.unlink()
@@ -385,8 +395,9 @@ def publish_pages_worktree() -> None:
     )
     if diff_result.returncode == 0:
         print("No Pages changes to publish.")
-        copy_public_dir()
-        return
+        return False
+    if diff_result.returncode != 1:
+        raise RuntimeError("Failed to check staged Pages changes.")
 
     git(
         "-C",
@@ -395,48 +406,7 @@ def publish_pages_worktree() -> None:
         "-m",
         f"Publish Allure report for pipeline {require_env('CI_PIPELINE_ID')} [skip ci]",
     )
-
-    max_attempts = 3
-    for attempt in range(1, max_attempts + 1):
-        remote_result = git(
-            "-C",
-            str(PAGES_WORKTREE),
-            "ls-remote",
-            "--exit-code",
-            "--heads",
-            "origin",
-            f"refs/heads/{branch}",
-            check=False,
-        )
-
-        if remote_result.returncode == 0:
-            git("-C", str(PAGES_WORKTREE), "pull", "--rebase", "origin", branch)
-        elif remote_result.returncode != 2:
-            raise RuntimeError(f"Failed to check remote storage branch '{branch}'.")
-
-        push_result = git(
-            "-C",
-            str(PAGES_WORKTREE),
-            "push",
-            "-o",
-            "ci.skip",
-            "origin",
-            f"HEAD:{branch}",
-            check=False,
-        )
-        if push_result.returncode == 0:
-            copy_public_dir()
-            return
-
-        if attempt == max_attempts:
-            raise RuntimeError(
-                f"Failed to push Pages content after {max_attempts} attempts."
-            )
-
-        print(
-            f"Pages push attempt {attempt}/{max_attempts} failed; retrying after rebase."
-        )
-        run_command(["sleep", "2"])
+    return True
 
 
 def load_summary_statistic(summary_path: Path) -> dict[str, int]:
