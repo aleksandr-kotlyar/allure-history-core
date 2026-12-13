@@ -380,3 +380,39 @@ def test_failed_retry_restores_live_report(publication, after_write):
         s3.publish_job(args, client)
     assert client.objects == before
     assert not comments
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_publication_fills_missing_legacy_links_without_replacing_reports(publication, cached):
+    args, client, _, _ = publication
+    legacy = "archive/dev/legacy"
+    client.add(legacy + "/job_11/index.html", b"legacy report")
+    if cached:
+        client.add(legacy + "/" + gui.NAVIGATION_METADATA_FILENAME, json.dumps({
+            "version": 1, "modified_at": "",
+            "latest": {"path": "job_11", "modified_at": ""},
+        }).encode())
+
+    s3.publish_job(args, client)
+
+    parent = client.objects["archive/dev/index.html"]["body"]
+    assert b'href="legacy/latest/"' in parent
+    assert b'href="legacy/"' in parent
+    assert b'job_11/' in client.objects[legacy + "/index.html"]["body"]
+    assert b'../job_11/' in client.objects[legacy + "/latest/index.html"]["body"]
+    assert client.objects[legacy + "/job_11/index.html"]["body"] == b"legacy report"
+    assert ("put", legacy + "/job_11/index.html") not in client.writes
+
+
+def test_missing_group_page_keeps_existing_latest_alias(publication):
+    args, client, _, _ = publication
+    legacy = "archive/dev/legacy"
+    client.add(legacy + "/job_11/index.html", b"legacy report")
+    alias = legacy + "/latest/index.html"
+    client.add(alias, b"custom redirect")
+
+    s3.publish_job(args, client)
+
+    assert legacy + "/index.html" in client.objects
+    assert client.objects[alias]["body"] == b"custom redirect"
+    assert ("put", alias) not in client.writes

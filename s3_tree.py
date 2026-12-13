@@ -127,7 +127,8 @@ class SparseTree:
         modified = record.get("modified_at", "")
         if not isinstance(modified, str):
             raise ValueError(f"Invalid modification time in S3 navigation metadata: {folder}")
-        (local / gui.MODIFIED_AT_FILENAME).write_text(modified, encoding="utf-8")
+        if not self.has_entry_page(folder):
+            return False
         latest = record.get("latest")
         if latest is not None:
             if (not isinstance(latest, dict) or not isinstance(latest.get("path"), str)
@@ -138,11 +139,28 @@ class SparseTree:
                 raise ValueError(f"Invalid latest report path in S3 navigation metadata: {folder}")
             if path.name.startswith("job_") and not self.has_entry_page(folder / path):
                 return False
+            if not self.has_entry_page(folder / path.parent / gui.LATEST_DIRNAME):
+                return False
             report = local / path
             (report / "widgets").mkdir(parents=True, exist_ok=True)
             (report / gui.INDEX_FILENAME).touch()
             (report / gui.MODIFIED_AT_FILENAME).write_text(latest["modified_at"], encoding="utf-8")
+        (local / gui.MODIFIED_AT_FILENAME).write_text(modified, encoding="utf-8")
         return True
+
+    def missing_navigation(self) -> list[Path]:
+        pages = []
+        for folder in sorted(self.cache_folders - self.force):
+            files, _ = self.listings[folder]
+            local = self.public / folder
+            if gui.INDEX_FILENAME not in files:
+                pages.append(gui.index_folder(local, root=self.public))
+            else:
+                gui.generate_latest_alias(local, root=self.public)
+            alias = local / gui.LATEST_DIRNAME
+            if (alias / gui.INDEX_FILENAME).is_file() and not self.has_entry_page(folder / gui.LATEST_DIRNAME):
+                pages.append(alias / gui.INDEX_FILENAME)
+        return pages
 
     def restore(self) -> None:
         self.restore_folder(Path())

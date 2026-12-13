@@ -409,6 +409,7 @@ def publish_job(args, client) -> None:
                                   public_title=args.public_title, skip_index=True)
             for folder in sorted(tree.force, key=lambda value: len(value.parts), reverse=True):
                 gui.index_folder(public / folder, root=public)
+            missing = tree.missing_navigation()
             metadata = tree.write_metadata()
         finally:
             gui.PUBLIC_TITLE = previous_title
@@ -439,6 +440,13 @@ def publish_job(args, client) -> None:
                 path = folder / name
                 if path.is_file():
                     navigation.add(path)
+        # Create missing destinations before publishing parent links. Never
+        # overwrite a page added by another publisher during generation.
+        def create_page(path):
+            client.put_object(Bucket=bucket, Key=prefix + path.relative_to(public).as_posix(),
+                              Body=path.read_bytes(), IfNoneMatch="*", **HTML_HEADERS)
+
+        transfer_files(create_page, missing)
         transfer_files(upload, sorted(navigation))
         transfer_files(upload, metadata)
 
