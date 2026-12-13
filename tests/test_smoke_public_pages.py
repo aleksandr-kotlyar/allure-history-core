@@ -73,3 +73,49 @@ def test_wait_for_public_pages_reports_unavailable_urls():
             delay_seconds=0,
             fetch=lambda requested_url: (503, requested_url),
         )
+
+
+@pytest.mark.parametrize("body", [b"", b"<html>Sign in</html>", b"<main>Not found</main>"])
+def test_smoke_retries_unexpected_success_pages(monkeypatch, body):
+    from io import BytesIO
+    import smoke_public_pages as smoke
+
+    urls = public_page_urls("https://reports.test", "dev", "main", "job_42")
+    calls = []
+
+    def open_page(request, timeout):
+        calls.append(request.full_url)
+        response = BytesIO(body)
+        response.status = 200
+        response.geturl = lambda: "https://reports.test/login" if b"Sign in" in body else request.full_url
+        return response
+
+    monkeypatch.setattr(smoke, "urlopen", open_page)
+    with pytest.raises(RuntimeError, match="job_42"):
+        wait_for_public_pages(urls, attempts=2, delay_seconds=0)
+    assert calls == [*urls, *urls]
+
+
+def test_smoke_checks_the_expected_page_at_each_url(monkeypatch):
+    from io import BytesIO
+    import smoke_public_pages as smoke
+
+    urls = public_page_urls("https://reports.test", "dev", "main", "job_42")
+    pages = {
+        urls[0]: b'<table class="index-table branch" data-progressive-list>',
+        urls[1]: b'<table class="index-table report" data-progressive-list>',
+        urls[2]: b'<meta http-equiv="refresh" content="0; url=../job_42/"><title>Redirecting to latest report...</title>',
+        urls[3]: b'<meta name="allure-report-uuid" content="42">',
+    }
+
+    def open_page(request, timeout):
+        response = BytesIO(pages[request.full_url])
+        response.status = 200
+        response.geturl = lambda: request.full_url
+        return response
+
+    monkeypatch.setattr(smoke, "urlopen", open_page)
+    wait_for_public_pages(urls, attempts=1)
+    pages[urls[3]] = pages[urls[0]]
+    with pytest.raises(RuntimeError, match="job_42"):
+        wait_for_public_pages(urls, attempts=1)

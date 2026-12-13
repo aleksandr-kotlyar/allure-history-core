@@ -26,13 +26,24 @@ def public_page_urls(base_url: str, environment: str, branch: str, report: str, 
     return (*urls, f"{base_url}/latest/", f"{base_url}/{quote(report, safe='')}/")
 
 
-def fetch_page(url: str) -> tuple[int, str]:
+def fetch_page(url: str, expected: str) -> tuple[int, str]:
     request = Request(url, headers={"User-Agent": USER_AGENT})
 
     with urlopen(request, timeout=15) as response:
         status = response.status
         final_url = response.geturl()
-        response.read(1)
+        if 200 <= status < 300:
+            # All three markers occur near the start of the generated HTML.
+            html = response.read(128 * 1024)
+            if expected == "report":
+                valid = b'name="allure-report-uuid"' in html
+            elif expected == "latest":
+                valid = (b'<meta http-equiv="refresh" content="0; url=' in html
+                         and b"Redirecting to latest report" in html)
+            else:
+                valid = b'<table class="index-table ' in html and b"data-progressive-list" in html
+            if not valid:
+                raise ValueError(f"Expected {expected} page, received HTTP {status} from {final_url}")
 
     return status, final_url
 
@@ -41,7 +52,7 @@ def wait_for_public_pages(
     urls: tuple[str, ...],
     attempts: int = DEFAULT_ATTEMPTS,
     delay_seconds: float = DEFAULT_DELAY_SECONDS,
-    fetch: Callable[[str], tuple[int, str]] = fetch_page,
+    fetch: Callable[[str], tuple[int, str]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     failures = {}
@@ -49,14 +60,23 @@ def wait_for_public_pages(
     for attempt in range(1, attempts + 1):
         failures = {}
 
-        for url in urls:
+        # public_page_urls puts the latest alias and the snapshot after all group indexes.
+        for index, url in enumerate(urls):
             try:
-                status, final_url = fetch(url)
+                if fetch is None:
+                    expected = "index"
+                    if index == len(urls) - 1:
+                        expected = "report"
+                    elif index == len(urls) - 2:
+                        expected = "latest"
+                    status, final_url = fetch_page(url, expected)
+                else:
+                    status, final_url = fetch(url)
                 if not 200 <= status < 300:
                     failures[url] = f"HTTP {status}"
                 else:
                     print(f"OK {url} -> {final_url} ({status})")
-            except (HTTPError, URLError, TimeoutError, OSError) as error:
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
                 failures[url] = str(error)
 
         if not failures:
