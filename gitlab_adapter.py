@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from allure_history import utc_timestamp
-from pages_publish import push_pages
+from pages_publish import copy_public_tree, push_pages
 from report_paths import public_report_url, report_group_path
 
 
@@ -335,9 +335,7 @@ def build_report(*, public_dir: Path | None = None, base_url: str = "", public_t
 
 
 def copy_public_dir() -> None:
-    if PUBLIC_DIR.exists():
-        shutil.rmtree(PUBLIC_DIR)
-    shutil.copytree(public_dir_path(), PUBLIC_DIR)
+    copy_public_tree(public_dir_path(), PUBLIC_DIR)
 
 
 def publish_pages_worktree() -> None:

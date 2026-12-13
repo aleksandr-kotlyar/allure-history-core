@@ -28,3 +28,9 @@ def public_report_url(base_url: str, group_path: Path, report_name: str) -> str:
     return base_url.rstrip("/") + "/" + "/".join(
         quote(part, safe="") for part in (*group_path.parts, report_name)
     ) + "/"
+
+
+def check_disjoint(first: Path, second: Path) -> None:
+    first, second = first.resolve(), second.resolve()
+    if first.is_relative_to(second) or second.is_relative_to(first):
+        raise ValueError(f"Report directories overlap: {first} and {second}")

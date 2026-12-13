@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from prune_reports import DEFAULT_REPORTS_TO_KEEP, check_retention, prune_reports
-from report_paths import path_segment, public_report_url, report_group_path
+from report_paths import check_disjoint, path_segment, public_report_url, report_group_path
 from smoke_public_pages import (
     DEFAULT_ATTEMPTS,
     DEFAULT_DELAY_SECONDS,
@@ -167,6 +167,10 @@ def build_report(args: argparse.Namespace) -> int:
     generated_report_dir = work_dir / report_name
     group_dir = public_dir / group_path
     history_dir = group_dir / "history"
+
+    check_disjoint(generated_report_dir, public_dir)
+    check_disjoint(generated_report_dir, results_dir)
+    check_disjoint(public_dir, results_dir)
 
     current = public_dir
     for part in group_path.parts:

@@ -239,3 +239,41 @@ def test_executor_and_history_alone_are_not_test_results(tmp_path, monkeypatch):
     assert allure_history.main(build_args(tmp_path, "team", "1")) == 1
     assert (results / "history").is_dir()
     assert not (tmp_path / "public").exists()
+
+
+def test_overlapping_generation_preserves_the_published_snapshot(tmp_path, capsys):
+    from tests.test_allure_history import fake_allure
+
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "test-result.json").write_text("{}")
+    group = tmp_path / "public/same"
+    snapshot = group / "job_17/index.html"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text("published")
+    args = build_args(tmp_path, "same", "17")
+    args[args.index("--work-dir") + 1] = str(group)
+
+    assert allure_history.main(args + ["--allure-command", str(fake_allure(tmp_path))]) == 1
+    assert "overlap" in capsys.readouterr().err
+    assert snapshot.read_text() == "published"
+    assert not (results / "executor.json").exists()
+
+
+@pytest.mark.parametrize("adapter", [github_adapter, gitlab_adapter])
+def test_copy_public_dir_preserves_its_source_and_checks_before_removal(tmp_path, monkeypatch, adapter):
+    monkeypatch.chdir(tmp_path)
+    public = tmp_path / "public"
+    public.mkdir()
+    index = public / "index.html"
+    index.write_text("published")
+    monkeypatch.setenv("ALLURE_HISTORY_PUBLIC_DIR", "./public")
+    adapter.copy_public_dir()
+    assert index.read_text() == "published"
+
+    for source in ("public/nested", ".", "missing"):
+        (public / "nested").mkdir(exist_ok=True)
+        monkeypatch.setenv("ALLURE_HISTORY_PUBLIC_DIR", source)
+        with pytest.raises((ValueError, RuntimeError)):
+            adapter.copy_public_dir()
+        assert index.read_text() == "published"

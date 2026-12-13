@@ -1,5 +1,19 @@
+import shutil
 from collections.abc import Callable
 from pathlib import Path
+
+from report_paths import check_disjoint
+
+
+def copy_public_tree(source: Path, destination: Path) -> None:
+    if not source.is_dir():
+        raise RuntimeError(f"Generated public directory does not exist: {source}")
+    if source.resolve() == destination.resolve():
+        return
+    check_disjoint(source, destination)
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(source, destination)
 
 
 def push_pages(
