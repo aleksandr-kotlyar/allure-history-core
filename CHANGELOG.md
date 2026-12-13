@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 2026.5.0
+## 2026.13.0 (2026-12-13)
 
 Publish Allure reports directly to S3 from GitLab CI or GitHub Actions.
 Core restores the group's history and uploads the new report without
@@ -35,8 +35,9 @@ allure-version: "2.42.0"
   without a download. To keep **2.42.0**, use the setting above. Core fetches
   the requested version from Maven Central and checks its SHA-256 and CLI
   version before generating the report. A failed check stops the job.
-- Core releases use `YYYY.CORE.0`. The GitLab and GitHub adapters have
-  independent release numbers. Choose an adapter that pins Core `2026.5.0`
+- Core releases use `YYYY.CORE.0`. This is the 13th version of 2026, counting
+  the earlier monorepo releases. The GitLab and GitHub adapters have
+  independent release numbers. Choose an adapter that pins Core `2026.13.0`
   to use `allure-version`.
 
 ### Fixed

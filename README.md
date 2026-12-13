@@ -377,11 +377,12 @@ deployment remains in the calling workflow.
 Core uses `YYYY.CORE.0`. Use the year of the Core tag pipeline and increment
 the middle number once per published version, including bug fixes. The first
 version each year is `YYYY.1.0`. Existing tags keep their original meaning.
-For example, the first series after `2026.4.1` is `2026.5.0`.
+The 2026 counter includes the 12 distinct versions from the monorepo and
+Core (`2026.2.1` through `2026.2.11` and `2026.4.1`). The next is `2026.13.0`.
 
 Each adapter uses `YYYY.CORE.N` and starts its own counter at 1 on each
-Core version. Component `2026.5.7` and Action `2026.5.2` both require the
-digest of `2026.5.0`, even if an adapter ships the following year.
+Core version. Component `2026.13.7` and Action `2026.13.2` both require the
+digest of `2026.13.0`, even if an adapter ships the following year.
 
 1. Check the next version in `check-core-version`. Add its own section to
    `CHANGELOG.md` before creating a protected tag on a reviewed

@@ -17,9 +17,10 @@ def core_for_adapter(version):
 
 
 def next_core(year, tags):
-    # Older releases used a nonzero patch. Never reuse their year and series.
+    # Count the 12 distinct 2026 versions across the monorepo and Core before the switch.
+    legacy_count = 12 if year == "2026" else 0
     series = [int(m[2]) for tag in tags if (m := VERSION.fullmatch(tag)) and m[1] == year]
-    return f"{year}.{max(series, default=0) + 1}.0"
+    return f"{year}.{max([legacy_count, *series]) + 1}.0"
 
 
 def check_core(version, year, tags):
