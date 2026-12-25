@@ -1214,12 +1214,14 @@ def latest_report_link_label(entry: Path, latest_report: Path | None) -> str:
     return latest_report.parent.name
 
 
-def branch_entry_cells(folder: Path, entry: Path) -> list[str]:
+def branch_entry_cells(folder: Path, entry: Path, *, direct_only: bool = False) -> list[str]:
     latest_report = (
         latest_report_for(entry)
         if entry.is_dir() and not is_report_folder(entry)
         else None
     )
+    if direct_only and latest_report is not None and latest_report.parent != entry:
+        latest_report = None
     latest_href = latest_alias_href(folder, latest_report)
 
     if latest_href:
@@ -1231,7 +1233,7 @@ def branch_entry_cells(folder: Path, entry: Path) -> list[str]:
             href=latest_href,
             label=escape(latest_report_link_label(entry, latest_report)),
         )
-    elif entry.is_dir():
+    elif entry.is_dir() and not direct_only:
         latest_content = (
             '<div class="entry-title">'
             '<span class="entry-link entry-name-text">{label}</span>'
@@ -1359,25 +1361,24 @@ def entry_row(
     show_branch_navigation: bool,
     root: Path | None = None,
     report_base_url: str = "",
+    *,
+    static_parent: bool = False,
 ) -> list[str]:
     title = entry_title_html(entry, latest_report == entry, root, report_base_url)
     summary_cells = report_summary_cells(entry, summaries.get(entry), root, report_base_url) if summaries else []
     primary_cells = (
-        branch_entry_cells(folder, entry)
+        branch_entry_cells(folder, entry, direct_only=static_parent)
         if show_branch_navigation
         else [f'                <td class="name-cell">{title}</td>']
     )
 
-    return [
-        '            <tr data-list-row>',
-        *primary_cells,
-        *summary_cells,
-        (
+    cells = primary_cells + summary_cells
+    if not static_parent:
+        cells.append(
             '                <td class="modified-cell" data-label="Modified">'
             f"{escape(format_entry_modified_at(entry))}</td>"
-        ),
-        "            </tr>",
-    ]
+        )
+    return ['            <tr data-list-row>', *cells, "            </tr>"]
 
 
 def empty_row(column_count: int) -> list[str]:
@@ -1459,12 +1460,17 @@ def encode_navigation(record: dict) -> str:
 
 def build_index_html(
     folder: Path, entries: list[Path], *, root: Path | None = None, report_base_url: str = "",
+    static_parents: bool = False,
 ) -> str:
     title = display_path(folder, root)
     desktop_batch_size, mobile_batch_size = configured_list_batch_sizes()
-    latest_report = latest_report_for(folder)
     summaries = {entry: read_report_summary(entry) for entry in entries if is_report_folder(entry)}
     show_report_summary = bool(summaries)
+    static = static_parents and not show_report_summary
+    latest_report = None if static else latest_report_for(folder)
+    if static:
+        entries = sorted(entries, key=lambda e: (e.name not in PINNED_ENTRY_NAMES, not e.is_dir(),
+                                                 e.name.casefold(), e.name))
     show_branch_navigation = not show_report_summary and is_branch_index(folder)
     column_count = 4 if show_report_summary else 3 if show_branch_navigation else 2
     table_mode_class = "has-summary" if show_report_summary else "directory-index"
@@ -1481,6 +1487,10 @@ def build_index_html(
         else """
                     <th class="name-cell">Name</th>""".rstrip()
     )
+    if static:
+        column_count -= 1
+    else:
+        table_headers += '\n                    <th class="modified-cell">Modified</th>'
     rows: list[str] = []
 
     if entries:
@@ -1494,19 +1504,22 @@ def build_index_html(
                     show_branch_navigation,
                     root,
                     report_base_url,
+                    static_parent=static,
                 )
             )
     else:
         rows.extend(empty_row(column_count))
 
     body = "\n".join(rows)
+    navigation = (encode_navigation({"version": 1, "modified_at": "", "latest": None, "reports": {}})
+                  if static else navigation_json(folder, latest_report, summaries))
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    {NAVIGATION_TAG}{navigation_json(folder, latest_report, summaries)}</script>
+    {NAVIGATION_TAG}{navigation}</script>
     <title>{escape(title)}</title>
     <script>
 {THEME_INIT_SCRIPT.rstrip()}
@@ -1526,7 +1539,6 @@ def build_index_html(
             <thead>
                 <tr>
 {table_headers}
-                    <th class="modified-cell">Modified</th>
                 </tr>
             </thead>
             <tbody>
@@ -1549,7 +1561,7 @@ def build_index_html(
 
 def index_folder(
     folder: str | Path, *, root: Path | None = None,
-    output_dir: Path | None = None, report_base_url: str = "",
+    output_dir: Path | None = None, report_base_url: str = "", static_parents: bool = False,
 ) -> Path:
     path = Path(folder)
     path.mkdir(parents=True, exist_ok=True)
@@ -1560,7 +1572,8 @@ def index_folder(
     destination.mkdir(parents=True, exist_ok=True)
     index_path = destination / INDEX_FILENAME
     index_path.write_text(build_index_html(path, iter_entries(path), root=root,
-                                         report_base_url=report_base_url), encoding="utf-8")
+                                          report_base_url=report_base_url,
+                                          static_parents=static_parents), encoding="utf-8")
 
     generate_latest_alias(path, output_folder=destination, root=root,
                           report_base_url=report_base_url)
@@ -1570,9 +1583,10 @@ def index_folder(
 
 def index_tree(
     root: str | Path, *, output_dir: Path | None = None, report_base_url: str = "",
+    static_parents: bool = False,
 ) -> list[Path]:
     path = Path(root)
     path.mkdir(parents=True, exist_ok=True)
 
-    return [index_folder(folder, root=path, output_dir=output_dir,
-                         report_base_url=report_base_url) for folder in iter_index_folders(path)]
+    return [index_folder(folder, root=path, output_dir=output_dir, report_base_url=report_base_url,
+                         static_parents=static_parents) for folder in iter_index_folders(path)]

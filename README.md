@@ -220,12 +220,17 @@ than a complete copy suitable for deployment elsewhere. Listings use
 the snapshot being retried and expired snapshots. Retained reports and
 unrelated files are preserved.
 
-Each navigation `index.html` embeds a non-executable JSON block
-(`script#allure-navigation`) with the latest report, modification time and
-direct report rows. The publisher lists the current group and its ancestors
-and reads neighbouring pointers from the start of their pages. Older pages
-can still use `.allure-history-navigation.json`. Without either pointer,
-Core discovers the subtree through folder listings and report metadata.
+S3 publication starts with the target group. Once registered, the group can
+publish new snapshots and retries without reading or writing ancestor indexes
+or listing siblings. The shared prefix lock still applies. Only first-time
+registration walks the parent chain and builds links to the group and its
+stable `latest/` redirect. Run `refresh-gui` to repair missing parents or
+update older parent pages that still display report dates.
+
+The group index embeds a non-executable JSON block (`script#allure-navigation`)
+with the latest report, modification time and direct report rows. Parent
+listings use directory names and stable links. Older neighbouring pages can
+still use `.allure-history-navigation.json` during registration.
 
 For the current group, Core matches cached rows against a live listing and
 reads individual reports only for new or invalid rows. The first publication

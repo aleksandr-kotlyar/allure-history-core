@@ -108,9 +108,8 @@ def restore_row(report: Path, row: dict) -> None:
 class SparseTree:
     """Materialize small metadata and remember exactly which sources were read.
 
-    Updated groups and their ancestors are always listed live. Other subtrees
-    need only their cached latest-report pointer. Legacy subtrees are discovered
-    with delimiter listings until their own navigation is updated.
+    List the target group first. Only registering a new group requires its
+    ancestors and their neighbours.
     """
 
     def __init__(self, client, bucket: str, prefix: str, public: Path, group: Path,
@@ -123,7 +122,8 @@ class SparseTree:
         self.cache_folders = set()
         self.expired = set()
         self.retry_page = None
-        self.force = {Path(), group, *group.parents}
+        self.registered = False
+        self.force = {group}
 
     def key(self, folder: Path, name: str = "") -> str:
         relative = (folder / name).as_posix()
@@ -147,16 +147,16 @@ class SparseTree:
             raise ValueError(f"S3 navigation metadata is too large: {key}")
         return data
 
-    def has_entry_page(self, folder: Path) -> bool:
+    def head_entry_page(self, folder: Path) -> dict | None:
         key = self.key(folder, gui.INDEX_FILENAME)
         try:
             response = self.client.head_object(Bucket=self.bucket, Key=key)
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
-                return False
+                return None
             raise
         self.metadata_etags[key] = response["ETag"]
-        return True
+        return response
 
     def group_rows(self, files: dict, folders: set[str]) -> dict:
         page = files.get(gui.INDEX_FILENAME)
@@ -179,6 +179,7 @@ class SparseTree:
         rows = record.get("reports")
         if not isinstance(rows, dict):
             return {}
+        self.registered = bool(rows.keys() & folders)
         if html is not None and self.report_name in rows:
             # Invalidate just this row before overwriting a snapshot. A failed
             # retry must not leave the old statistics in use for the next job.
@@ -219,9 +220,9 @@ class SparseTree:
             path = Path(relative_key(latest["path"]))
             if any(part in gui.HIDDEN_INDEX_ENTRIES for part in path.parts):
                 raise ValueError(f"Invalid latest report path in S3 navigation metadata: {folder}")
-            if path.name.startswith("job_") and not self.has_entry_page(folder / path):
+            if path.name.startswith("job_") and not self.head_entry_page(folder / path):
                 return False
-            if not self.has_entry_page(folder / path.parent / gui.LATEST_DIRNAME):
+            if not self.head_entry_page(folder / path.parent / gui.LATEST_DIRNAME):
                 return False
             report = local / path
             (report / "widgets").mkdir(parents=True, exist_ok=True)
@@ -232,22 +233,38 @@ class SparseTree:
 
     def missing_navigation(self) -> list[Path]:
         pages = []
+        linked = set(self.force)
         for folder in sorted(self.cache_folders - self.force):
             files, _ = self.listings[folder]
             local = self.public / folder
             if gui.INDEX_FILENAME not in files:
-                pages.append(gui.index_folder(local, root=self.public))
+                # A page below an untouched legacy parent may not be linked yet.
+                if folder.parent not in linked:
+                    continue
+                pages.append(gui.index_folder(local, root=self.public, static_parents=True))
+                linked.add(folder)
             else:
                 gui.generate_latest_alias(local, root=self.public)
             alias = local / gui.LATEST_DIRNAME
-            if (alias / gui.INDEX_FILENAME).is_file() and not self.has_entry_page(folder / gui.LATEST_DIRNAME):
+            if (alias / gui.INDEX_FILENAME).is_file() and not self.head_entry_page(folder / gui.LATEST_DIRNAME):
                 pages.append(alias / gui.INDEX_FILENAME)
         return pages
 
     def restore(self) -> None:
-        self.restore_folder(Path())
-        # Missing groups still need live listings and metadata for their parents.
-        for folder in sorted(self.force, key=lambda value: len(value.parts)):
+        root = Path(self.prefix.rstrip("/"))
+        if gui.job_id(root) is not None or gui.report_datetime(root) is not None:
+            raise ValueError("--s3-uri must select a navigation root, not an Allure report")
+        self.restore_folder(self.group)
+        files, folders = self.listings[self.group]
+        if self.registered:
+            return
+        # Older indexes may have no rows. A folder marker alone is not a redirect.
+        if (gui.INDEX_FILENAME in files and gui.LATEST_DIRNAME in folders
+                and self.head_entry_page(self.group / gui.LATEST_DIRNAME)):
+            return
+
+        self.force.update(self.group.parents)
+        for folder in reversed(self.group.parents):
             if folder not in self.listings:
                 self.restore_folder(folder)
 
@@ -288,7 +305,7 @@ class SparseTree:
         # snapshots. New or uncached jobs still need their entry page checked.
         rows = self.group_rows(files, folders) if folder == self.group else {}
         folders = {name for name in folders
-                   if name in rows or not name.startswith("job_") or self.has_entry_page(folder / name)}
+                   if name in rows or not name.startswith("job_") or self.head_entry_page(folder / name)}
         if folder == self.group and self.keep > 0:
             jobs = sorted({name for name in folders if name.startswith("job_")} | {self.report_name},
                           key=lambda name: (retention_id(Path(name)), name))
@@ -297,6 +314,8 @@ class SparseTree:
                 raise ValueError("The new report ID falls outside REPORTS_TO_KEEP; use a newer unique ID")
         for name in sorted(folders - gui.HIDDEN_INDEX_ENTRIES):
             child = folder / name
+            if child == self.group:
+                continue  # Already restored before walking the parents.
             if folder == self.group and (name in self.expired or name == self.report_name):
                 # S3 has already selected its ID window. Only surviving jobs
                 # should participate in the local time-based retention check.

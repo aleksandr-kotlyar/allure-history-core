@@ -199,7 +199,8 @@ def prepare(args, client) -> Path:
             os.environ[gui.SHOW_INTRO_ENV] = "false"
         index_reports(argparse.Namespace(public_dir=str(output / "source"),
                                          output_dir=str(output / "public"),
-                                         report_base_url=args.public_url, public_title=title))
+                                         report_base_url=args.public_url, public_title=title),
+                      static_parents=True)
     finally:
         if intro is None:
             os.environ.pop(gui.SHOW_INTRO_ENV, None)
@@ -492,6 +493,33 @@ def protect_snapshot(client, bucket, prefix, previous, files, transfers):
             raise
 
 
+def create_missing_pages(tree, missing):
+    """Create destinations before links, without claiming another writer's pages."""
+    if not missing:
+        return
+    owner = {"allure-publication": uuid4().hex}
+    created = {}
+    for path in reversed(missing):
+        folder = path.parent.relative_to(tree.public)
+        key = tree.key(folder, gui.INDEX_FILENAME)
+        try:
+            page = tree.client.put_object(Bucket=tree.bucket, Key=key, Body=path.read_bytes(),
+                                          Metadata=owner, IfNoneMatch="*", **HTML_HEADERS)
+        except Exception:
+            # Distinguish a lost response from a conflict or an absent parent.
+            page = tree.head_entry_page(folder)
+            if page is None:
+                # A child left behind would look registered on its own retry.
+                for child, etag in reversed(created.items()):
+                    if child.is_relative_to(folder):
+                        tree.client.delete_object(Bucket=tree.bucket, Key=tree.key(child, gui.INDEX_FILENAME),
+                                                  IfMatch=etag)
+                raise
+            if page.get("Metadata") != owner:
+                raise
+        created[folder] = page["ETag"]
+
+
 def publish_job(args, client, credentials=None) -> None:
     if args.provider == "github":
         import github_adapter as provider
@@ -542,7 +570,7 @@ def publish_job(args, client, credentials=None) -> None:
             provider.build_report(public_dir=public, base_url=public_url,
                                   public_title=args.public_title, skip_index=True)
             for folder in sorted(tree.force, key=lambda value: len(value.parts), reverse=True):
-                gui.index_folder(public / folder, root=public)
+                gui.index_folder(public / folder, root=public, static_parents=True)
             missing = tree.missing_navigation()
         finally:
             gui.PUBLIC_TITLE = previous_title
@@ -570,22 +598,15 @@ def publish_job(args, client, credentials=None) -> None:
         transfers.copy_files(history, history_prefix,
                              (path.relative_to(history).as_posix() for path in history.rglob("*") if path.is_file()),
                              upload=True)
-        navigation = set()
-        for relative in tree.force:
-            folder = public / relative
-            for name in ("index.html", "latest/index.html", ".modified_at"):
-                path = folder / name
-                if path.is_file():
-                    navigation.add(path)
-        # Create missing destinations before publishing parent links. Never
-        # overwrite a page added by another publisher during generation.
-        def create_page(path):
-            client.put_object(Bucket=bucket, Key=prefix + path.relative_to(public).as_posix(),
-                              Body=path.read_bytes(), IfNoneMatch="*", **HTML_HEADERS)
+        navigation = [snapshot.parent / name for name in ("index.html", "latest/index.html", ".modified_at")]
+        parents = [public / folder / name for folder in sorted(tree.force - {group})
+                   for name in ("index.html", "latest/index.html") if (public / folder / name).is_file()]
 
-        transfer_files(create_page, missing)
-        transfer_files(upload, sorted(navigation))
-        for path in [*missing, *navigation]:
+        # Register the group before its page can signal completion to a retry.
+        transfer_files(upload, parents)
+        create_missing_pages(tree, missing)
+        transfer_files(upload, navigation)
+        for path in [*missing, *parents, *navigation]:
             if path.name != gui.INDEX_FILENAME or path.parent.name == gui.LATEST_DIRNAME:
                 continue
             folder = path.parent.relative_to(public)

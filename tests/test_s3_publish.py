@@ -471,31 +471,227 @@ def test_group_index_change_between_listing_and_read_aborts_before_upload(public
     assert all(key.endswith(s3.LOCK_NAME) for _, key in client.writes)
 
 
+@pytest.mark.parametrize("run_id", ["3", "4"])
+def test_existing_namespace_never_visits_parents_or_siblings(publication, monkeypatch, run_id):
+    args, client, restored, _ = publication
+    s3.publish_job(args, client)
+    # Even broken navigation above the namespace is an explicit refresh concern.
+    del client.objects["archive/dev/index.html"]
+    client.add("archive/index.html", b"custom page")
+    before = deepcopy(client.objects)
+    client.reads.clear()
+    client.writes.clear()
+    client.listings.clear()
+    heads = []
+    head = client.head_object
+
+    def track_head(**kwargs):
+        heads.append(kwargs["Key"])
+        return head(**kwargs)
+
+    monkeypatch.setattr(client, "head_object", track_head)
+    Path("job_3").rename("first-generation")
+    monkeypatch.setenv("GITHUB_RUN_ID", run_id)
+    args.public_dir = "second/public"
+    s3.publish_job(args, client)
+
+    assert restored == ["previous trend", "new trend"]
+    assert all(key.startswith(ROOT + "/") for key in client.reads + heads)
+    assert all(prefix.startswith(ROOT + "/") for prefix, _ in client.listings)
+    assert all(key.startswith(ROOT + "/") or key == "archive/" + s3.LOCK_NAME for _, key in client.writes)
+    for key in before.keys() | client.objects.keys():
+        if not key.startswith(ROOT + "/"):
+            assert client.objects.get(key) == before.get(key)
+    assert f"../job_{run_id}/".encode() in client.objects[f"{ROOT}/latest/index.html"]["body"]
+    assert f"job_{run_id}" in embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]
+
+
+def test_existing_legacy_namespace_migrates_without_touching_its_parent(publication):
+    args, client, _, _ = publication
+    parent = "archive/dev/project/index.html"
+    client.add(parent, b"existing links")
+    client.add(f"{ROOT}/index.html", b"legacy navigation")
+    client.add(f"{ROOT}/latest/index.html", b"old redirect")
+    s3.publish_job(args, client)
+    assert client.objects[parent]["body"] == b"existing links"
+    assert all(prefix.startswith(ROOT + "/") for prefix, _ in client.listings)
+    assert embedded(client.objects[f"{ROOT}/index.html"]["body"])["latest"]["path"] == "job_3"
+
+
+def test_new_namespace_adds_stable_links_and_preserves_existing_sibling(publication, monkeypatch):
+    args, client, _, _ = publication
+    s3.publish_job(args, client)
+    previous = {key: obj for key, obj in client.objects.items() if key.startswith(ROOT + "/")}
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "dev/project/alpha")
+    monkeypatch.setenv("GITHUB_RUN_ID", "4")
+    args.public_dir = "second/public"
+    s3.publish_job(args, client)
+
+    for key, obj in previous.items():
+        assert client.objects[key] == obj
+    for folder in ("archive", "archive/dev", "archive/dev/project"):
+        html = client.objects[folder + "/index.html"]["body"]
+        assert b"job_" not in html
+        assert b'<th class="modified-cell">' not in html
+        assert embedded(html)["latest"] is None
+        assert not embedded(html)["modified_at"]
+        assert folder + "/.modified_at" not in client.objects
+    parent = client.objects["archive/dev/project/index.html"]["body"]
+    assert parent.index(b'href="alpha/latest/"') < parent.index(b'href="browser%20name/latest/"')
+    assert b'href="alpha/"' in parent and b'href="browser%20name/"' in parent
+    assert b"../job_4/" in client.objects["archive/dev/project/alpha/latest/index.html"]["body"]
+
+
+def test_failed_parent_upload_does_not_skip_registration_on_retry(publication):
+    args, client, _, _ = publication
+    client.fail_key = "archive/dev/project/index.html"
+    with pytest.raises(RuntimeError, match="interrupted"):
+        s3.publish_job(args, client)
+    Path("job_3").rename("first-generation")
+    args.public_dir = "retry/public"
+    s3.publish_job(args, client)
+    assert b'href="browser%20name/latest/"' in client.objects["archive/dev/project/index.html"]["body"]
+    assert b"../job_3/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
+
+
+def test_latest_folder_marker_does_not_skip_first_registration(publication, monkeypatch):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/branch")
+    client.add("archive/new/branch/index.html", b"empty directory")
+    client.add("archive/new/branch/latest/", b"")
+    s3.publish_job(args, client)
+    assert b'href="branch/latest/"' in client.objects["archive/new/index.html"]["body"]
+
+
+def test_sibling_cannot_hide_failed_registration(publication, monkeypatch):
+    args, client, _, _ = publication
+    parent = "archive/dev/project/index.html"
+    client.add(parent, b"old navigation")
+    for run_id, group in (("3", GROUP), ("4", "dev/project/sibling")):
+        monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", group)
+        monkeypatch.setenv("GITHUB_RUN_ID", run_id)
+        args.public_dir = f"run-{run_id}/public"
+        client.fail_key = parent
+        with pytest.raises(RuntimeError, match="interrupted"):
+            s3.publish_job(args, client)
+    assert client.objects[parent]["body"] == b"old navigation"
+
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", GROUP)
+    monkeypatch.setenv("GITHUB_RUN_ID", "5")
+    args.public_dir = "retry/public"
+    s3.publish_job(args, client)
+    assert b'href="browser%20name/latest/"' in client.objects[parent]["body"]
+
+
+@pytest.mark.parametrize("destination", ["main/index.html", "main/latest/index.html"])
+def test_failed_neighbour_creation_cannot_cache_broken_links(publication, destination):
+    args, client, _, _ = publication
+    del client.objects["archive/other/index.html"], client.objects["archive/other/main/index.html"]
+    client.fail_key = "archive/other/" + destination
+    with pytest.raises(RuntimeError, match="interrupted"):
+        s3.publish_job(args, client)
+    Path("job_3").rename("first-generation")
+    args.public_dir = "retry/public"
+    s3.publish_job(args, client)
+    assert b'href="main/latest/"' in client.objects["archive/other/index.html"]["body"]
+    assert b"job_50/" in client.objects["archive/other/main/index.html"]["body"]
+    assert b"../job_50/" in client.objects["archive/other/main/latest/index.html"]["body"]
+
+
+@pytest.mark.parametrize("destination", ["index.html", "main/index.html", "main/latest/index.html"])
+def test_lost_neighbour_response_keeps_destinations_linked(publication, destination):
+    args, client, _, _ = publication
+    del client.objects["archive/other/index.html"], client.objects["archive/other/main/index.html"]
+    client.fail_key = "archive/other/" + destination
+    client.fail_after_write = True
+
+    s3.publish_job(args, client)
+
+    assert b'href="main/latest/"' in client.objects["archive/other/index.html"]["body"]
+    assert b"job_50/" in client.objects["archive/other/main/index.html"]["body"]
+    assert b"../job_50/" in client.objects["archive/other/main/latest/index.html"]["body"]
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_neighbour_cleanup_only_removes_confirmed_own_pages(publication, monkeypatch, foreign):
+    args, client, _, _ = publication
+    parent = "archive/other/index.html"
+    child = "archive/other/main/index.html"
+    del client.objects[parent], client.objects[child]
+    put = client.put_object
+
+    def interrupt(**kwargs):
+        if kwargs["Key"] == child:
+            if foreign:
+                client.add(child, kwargs["Body"])
+            else:
+                put(**kwargs)
+            raise RuntimeError("interrupted child")
+        if kwargs["Key"] == parent:
+            raise RuntimeError("interrupted parent")
+        return put(**kwargs)
+
+    monkeypatch.setattr(client, "put_object", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted child" if foreign else "interrupted parent"):
+        s3.publish_job(args, client)
+    assert (child in client.objects) == foreign
+    assert ("archive/other/main/latest/index.html" in client.objects) == foreign
+
+
+def test_failed_neighbour_parent_does_not_mark_its_group_as_registered(publication, monkeypatch):
+    args, client, _, _ = publication
+    parent = "archive/other/index.html"
+    del client.objects[parent], client.objects["archive/other/main/index.html"]
+    client.fail_key = parent
+    with pytest.raises(RuntimeError, match="interrupted"):
+        s3.publish_job(args, client)
+
+    # The next publisher may be the affected neighbour itself.
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "other/main")
+    monkeypatch.setenv("GITHUB_RUN_ID", "51")
+    args.public_dir = "second/public"
+    s3.publish_job(args, client)
+    assert b'href="main/latest/"' in client.objects[parent]["body"]
+    assert b"../job_51/" in client.objects["archive/other/main/latest/index.html"]["body"]
+
+
+def test_mixed_depth_parent_links_to_project_and_direct_namespace(publication):
+    args, client, _, _ = publication
+    client.add("archive/dev/legacy/job_11/index.html", b"legacy report")
+    s3.publish_job(args, client)
+    html = client.objects["archive/dev/index.html"]["body"]
+    assert b'href="legacy/latest/"' in html
+    assert b'href="project/">project/</a>' in html
+    assert b'href="project/browser%20name/latest/"' not in html
+
+
 def test_cached_neighbour_does_not_require_listing_its_large_archive(publication, monkeypatch):
     args, client, restored, _ = publication
-    # A missing neighbour page is created once and then reused.
+    # Register a second namespace to exercise cached neighbours during creation.
     del client.objects["archive/other/index.html"]
     s3.publish_job(args, client)
-    assert embedded(client.objects["archive/other/index.html"]["body"])["latest"]["path"] == "main/job_50"
+    assert embedded(client.objects["archive/other/index.html"]["body"])["latest"] is None
+    assert b'href="main/latest/"' in client.objects["archive/other/index.html"]["body"]
     client.add("archive/other/" + gui.NAVIGATION_METADATA_FILENAME, b"stale legacy JSON")
     for number in range(10_000):
         client.add(f"archive/other/main/job_50/data/attachments/{number}.txt", b"old attachment")
     client.listings.clear()
     client.reads.clear()
     client.writes.clear()
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "dev/project/second")
     monkeypatch.setenv("GITHUB_RUN_ID", "4")
     args.public_dir = "second/public"
 
     s3.publish_job(args, client)
 
-    assert restored == ["previous trend", "new trend"]
+    assert restored == ["previous trend", None]
     assert not any(prefix.startswith("archive/other/") for prefix, _ in client.listings)
     assert [key for key in client.reads if key.startswith("archive/other/")] == [
         "archive/other/index.html"]
     assert not any(key.startswith("archive/other/") for _, key in client.writes)
     assert client.objects["archive/other/main/index.html"]["body"] == b"old neighbour group GUI"
     assert b'href="other/"' in client.objects["archive/index.html"]["body"]
-    assert b"../job_4/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
+    assert b"../job_4/" in client.objects["archive/dev/project/second/latest/index.html"]["body"]
 
 
 @pytest.mark.parametrize("keep", ["0", "2"])
@@ -625,7 +821,9 @@ def test_global_gui_refresh_is_explicit_and_can_be_rolled_back(publication, monk
                     "--output-dir", "gui-refresh"]) == 0
 
     assert client.objects["archive/other/main/index.html"]["body"] != b"old neighbour group GUI"
-    assert embedded(client.objects["archive/other/index.html"]["body"])["latest"]["path"] == "main/job_50"
+    assert embedded(client.objects["archive/other/index.html"]["body"])["latest"] is None
+    assert b'href="main/latest/"' in client.objects["archive/other/index.html"]["body"]
+    assert embedded(client.objects["archive/other/main/index.html"]["body"])["latest"]["path"] == "job_50"
     assert not any(key.endswith(gui.NAVIGATION_METADATA_FILENAME) for key in client.objects)
     for key, item in before.items():
         if "/job_" in key or "/history/" in key:

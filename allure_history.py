@@ -316,7 +316,7 @@ def http_base_url(value: str) -> str:
     return value.rstrip("/")
 
 
-def index_reports(args: argparse.Namespace) -> int:
+def index_reports(args: argparse.Namespace, *, static_parents: bool = False) -> int:
     import generate_index
 
     source = Path(args.public_dir).resolve()
@@ -332,7 +332,8 @@ def index_reports(args: argparse.Namespace) -> int:
     previous_title = generate_index.PUBLIC_TITLE
     try:
         generate_index.PUBLIC_TITLE = args.public_title
-        generate_index.index_tree(source, output_dir=output, report_base_url=base_url)
+        generate_index.index_tree(source, output_dir=output, report_base_url=base_url,
+                                  static_parents=static_parents)
     finally:
         generate_index.PUBLIC_TITLE = previous_title
     return 0
