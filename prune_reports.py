@@ -1,4 +1,6 @@
 import shutil
+import sys
+
 from pathlib import Path
 
 
@@ -10,31 +12,28 @@ def validate_retention(keep: int) -> None:
         raise ValueError("--reports-to-keep (REPORTS_TO_KEEP) must be non-negative")
 
 
-def job_id(report_dir):
-    try:
-        return int(report_dir.name.removeprefix("job_"))
-    except ValueError:
-        return -1
+def dated_reports(folder: Path, *, warn=False):
+    from generate_index import is_report_folder, parse_modified_at, read_modified_at, report_name
 
-
-def retention_key(report: Path) -> tuple:
-    from generate_index import parse_modified_at, read_modified_at
-
-    modified = parse_modified_at(read_modified_at(report))
-    return (modified.timestamp() if modified else float("-inf"), job_id(report), report.name)
-
-
-def iter_jobs(folder: Path):
-    return (entry for entry in folder.iterdir()
-            if entry.name.startswith("job_") and not entry.is_symlink() and entry.is_dir())
+    for entry in folder.iterdir():
+        if entry.is_symlink() or not report_name(entry) or not is_report_folder(entry):
+            continue
+        if parse_modified_at(read_modified_at(entry)):
+            yield entry
+        elif warn:
+            print(f"WARNING: keeping report without a valid date: {entry}", file=sys.stderr)
 
 
 def check_retention(folder: Path, incoming: Path, keep: int) -> None:
     if keep == 0:
         return
-    key = retention_key(incoming)
-    newer = sum(retention_key(report) > key
-                for report in iter_jobs(folder) if report.name != incoming.name)
+    from generate_index import entry_sort_key, parse_modified_at, read_modified_at
+
+    if not parse_modified_at(read_modified_at(incoming)):
+        return
+    key = entry_sort_key(incoming)
+    newer = sum(entry_sort_key(report) < key
+                for report in dated_reports(folder) if report.name != incoming.name)
     if newer >= keep:
         raise ValueError(f"{incoming.name} falls outside the {keep} most recent reports in {folder}")
 
@@ -48,11 +47,10 @@ def prune_reports(path, keep=DEFAULT_REPORTS_TO_KEEP):
         print(f"Reports path does not exist: {reports_dir}")
         return 0
 
-    job_reports = sorted(
-        iter_jobs(reports_dir),
-        key=retention_key,
-    )
-    reports_to_delete = job_reports[:-keep]
+    from generate_index import entry_sort_key
+
+    job_reports = sorted(dated_reports(reports_dir, warn=True), key=entry_sort_key)
+    reports_to_delete = job_reports[keep:]
 
     for report in reports_to_delete:
         shutil.rmtree(report)

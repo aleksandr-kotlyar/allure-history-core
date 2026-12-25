@@ -135,17 +135,19 @@ def prepare_pages_worktree() -> None:
 
 
 def build_report(*, public_dir: Path | None = None, base_url: str = "", public_title: str = "",
-                 skip_index: bool = False) -> None:
+                 skip_index: bool = False, snapshot_name: str = "") -> None:
     validate_runtime_commands()
     ensure_results_present()
 
     jid = job_id()
     run_command(report_command(
         provider="GitHub", ci_name="GitHub Actions", branch=report_branch(),
-        job_id=jid, modified_at=utc_timestamp(), base_url=base_url or pages_base_url(),
-        build_url=build_url(), build_name=f"GitHub Actions Run {jid}",
+        job_id=jid, modified_at=env_or("ALLURE_UPSTREAM_CREATED_AT", "") or utc_timestamp(),
+        base_url=base_url or pages_base_url(),
+        build_url=env_or("ALLURE_HISTORY_BUILD_URL", "") or build_url(),
+        build_name=env_or("ALLURE_HISTORY_BUILD_NAME", f"GitHub Actions Run {jid}"),
         version=generator_version(), version_url=generator_version_url(),
-        public_dir=public_dir, public_title=public_title, skip_index=skip_index,
+        public_dir=public_dir, public_title=public_title, skip_index=skip_index, snapshot_name=snapshot_name,
     ))
 
 

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Publish S3 groups in parallel with a separate lock per group. Upgrade all
+  writers together. Contention waits up to 300 seconds per acquisition by
+  default. See the [S3 publishing guide](README.md#publishing-reports-to-s3).
+- Reuse report rows in the existing S3 navigation JSON. The first publication
+  upgrades legacy groups automatically. Run `allure-history-s3-refresh-gui`
+  after changing published snapshots outside Core.
+- Recover legacy `.history/` trends when `history/` is empty.
+- Customize GitLab executor links and export report coordinates through
+  `allure-history.env` after publication.
+
+
 ### Changed
 
 - Core bundles checksum-verified `terryrankine/s5cmd` 2.4.2 for batch transfers

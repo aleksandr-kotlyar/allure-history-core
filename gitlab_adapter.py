@@ -8,16 +8,17 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from allure_history import comment_status, load_summary_statistic, utc_timestamp
+from allure_history import comment_status, http_base_url, load_summary_statistic, utc_timestamp
 from ci_adapter import (
-    PAGES_WORKTREE, copy_public_dir, ensure_git_available, env_or, git,
-    output_value, report_command, report_group, report_name, require_env,
+    OUTPUT_FILE, PAGES_WORKTREE, copy_public_dir, ensure_git_available, env_or, git,
+    output_data, output_value, report_command, report_group, report_name, require_env,
     results_dir_path, run_adapter, run_command, validate_runtime_commands,
 )
 from pages_publish import checkout_pages, commit_staged_pages, push_pages
 from report_paths import public_report_url
 
 
+DOTENV_FILE = Path("allure-history.env")
 MR_MARKER = "allure-history-report"
 
 
@@ -40,7 +41,8 @@ def job_id() -> str:
 
 def modified_at() -> str:
     return (
-        os.environ.get("CI_PIPELINE_CREATED_AT", "").strip()
+        os.environ.get("ALLURE_UPSTREAM_CREATED_AT", "").strip()
+        or os.environ.get("CI_PIPELINE_CREATED_AT", "").strip()
         or os.environ.get("CI_JOB_STARTED_AT", "").strip()
         or utc_timestamp()
     )
@@ -128,6 +130,22 @@ def ensure_results_present() -> None:
     )
 
 
+def write_dotenv() -> None:
+    """Expose only the publication result, never the CI environment or local paths."""
+    data = output_data()
+    fields = {"ALLURE_REPORT_URL": "report_url", "ALLURE_REPORT_ID": "report_id",
+              "ALLURE_REPORT_GROUP": "group_path"}
+    lines = []
+    for name, key in fields.items():
+        value = data.get(key)
+        if not isinstance(value, str) or not value or len(value.splitlines()) != 1 or value != value.strip():
+            raise RuntimeError(f"Invalid publication field: {key}")
+        lines.append(f"{name}={value}\n")
+    http_base_url(data["report_url"])
+    with DOTENV_FILE.open("x", encoding="utf-8") as output:
+        output.writelines(lines)
+
+
 def summary_path() -> Path:
     report = Path(output_value("snapshot_dir") or report_name(job_id()))
     return report / "widgets" / "summary.json"
@@ -145,18 +163,20 @@ def prepare_pages_worktree() -> None:
 
 
 def build_report(*, public_dir: Path | None = None, base_url: str = "", public_title: str = "",
-                 skip_index: bool = False) -> None:
+                 skip_index: bool = False, snapshot_name: str = "") -> None:
     validate_runtime_commands()
     jid = job_id()
     ensure_results_present()
-    run_command(report_command(
+    command = report_command(
         provider="GitLab", ci_name="GitLab CI", branch=report_branch(),
         job_id=jid, modified_at=modified_at(), base_url=base_url or require_env("CI_PAGES_URL"),
-        build_url=require_env("CI_PIPELINE_URL"), build_name=f"GitLab Job Run {jid}",
+        build_url=env_or("ALLURE_HISTORY_BUILD_URL", "") or require_env("CI_PIPELINE_URL"),
+        build_name=env_or("ALLURE_HISTORY_BUILD_NAME", f"GitLab Job Run {jid}"),
         version=component_version(),
         version_url="https://gitlab.com/explore/catalog/aleksandr-kotlyar/allure-history-gitlab",
-        public_dir=public_dir, public_title=public_title, skip_index=skip_index,
-    ))
+        public_dir=public_dir, public_title=public_title, skip_index=skip_index, snapshot_name=snapshot_name,
+    )
+    run_command(command)
 
 
 def publish_pages_worktree() -> None:
@@ -273,36 +293,22 @@ def gitlab_api_request(
         return 0, None
 
 
-def find_existing_note(notes: object, current_user_id: str) -> str:
+def find_existing_note(notes: object, current_user_id: str, report: str = "") -> str:
     if not isinstance(notes, list):
         return "NONE"
 
-    report_notes = [
-        note
-        for note in notes
-        if isinstance(note, dict)
-        and not note.get("system", False)
-        and (
-            "[Allure report" in str(note.get("body", ""))
-            or MR_MARKER in str(note.get("body", ""))
-        )
-    ]
-    own = [
-        note
-        for note in report_notes
-        if str(note.get("author", {}).get("id", "")) == current_user_id
-    ]
-    foreign = [
-        note
-        for note in report_notes
-        if str(note.get("author", {}).get("id", "")) != current_user_id
-    ]
-
-    if own:
-        return f"OWN:{own[0]['id']}"
-    if foreign:
-        return f"FOREIGN:{len(foreign)}"
-    return f"NONE:{len(report_notes)}/{len(notes)}"
+    namespace = report.rstrip("/").rpartition("/")[0]
+    for note in notes:
+        if not isinstance(note, dict) or note.get("system") or str(note.get("author", {}).get("id")) != current_user_id:
+            continue
+        body = str(note.get("body", ""))
+        if "[Allure report" not in body and MR_MARKER not in body:
+            continue
+        # Both job and timestamp URLs end in a single snapshot segment.
+        url = body.partition("[Allure report")[2].partition("](")[2].partition(")")[0].partition("#")[0]
+        if not report or url.rstrip("/").rpartition("/")[0] == namespace:
+            return f"OWN:{note['id']}"
+    return "NONE"
 
 
 def comment_mr() -> None:
@@ -328,7 +334,8 @@ def comment_mr() -> None:
         return
 
     statistic = load_summary_statistic(summary_path())
-    body = render_comment_body(report_url(), statistic)
+    report = report_url()
+    body = render_comment_body(report, statistic)
 
     user_status, user_data = gitlab_api_request(
         "GET",
@@ -358,7 +365,7 @@ def comment_mr() -> None:
         if status != 200 or not isinstance(notes, list):
             print(f"MR comment: could not read notes page {page} (HTTP {status:03d}). Skipping comment.")
             return
-        match = find_existing_note(notes, current_user_id)
+        match = find_existing_note(notes, current_user_id, report)
         if match.startswith("OWN:"):
             existing_note_id = match.removeprefix("OWN:")
             break
@@ -398,13 +405,23 @@ def comment_mr() -> None:
         print("MR comment: HTTP 000. Network error reaching GitLab API. Check CI/CD network settings.")
 
 
+def prepare_publication() -> None:
+    DOTENV_FILE.unlink(missing_ok=True)
+    # Trimming would silently select a different history and lock.
+    group = os.environ.get("ALLURE_HISTORY_GROUP_PATH", "")
+    if group != group.strip():
+        raise ValueError("group-path must not start or end with whitespace")
+
+
 def publish_job() -> None:
+    prepare_publication()
     print("Starting Allure History GitLab publish job.")
     ensure_publish_runtime_available()
     prepare_pages_worktree()
     build_report()
     publish_pages_worktree()
     comment_mr()
+    write_dotenv()
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -192,7 +192,7 @@ def test_stale_plan_refuses_to_publish_before_any_index_is_changed(tmp_path, sto
     with pytest.raises(RuntimeError, match="changed"):
         s3.apply_plan(plan_path, store)
     assert store.objects == before
-    assert all(key.endswith(s3.LOCK_NAME) for _, key in store.writes)
+    assert all(key in {"archive/" + s3.LOCK_NAME, "archive/" + s3.PARENT_LOCK} for _, key in store.writes)
 
 
 @pytest.mark.parametrize("timeout", [0, 3])
@@ -330,6 +330,15 @@ def test_empty_neighbour_groups_are_retained_in_navigation(tmp_path, store):
     plan_path = prepare(tmp_path, store)
     assert (plan_path.parent / "public/dev/another-project/empty/index.html").exists()
     assert (plan_path.parent / "public/dev/history-only/index.html").exists()
+
+
+def test_refresh_hides_first_upload_until_the_report_has_an_entry_page(tmp_path, store):
+    store.add("archive/dev/new/browser/job_9/data/log.txt", b"in progress")
+    store.add("archive/dev/new/browser/history/history.json", b"{}")
+    store.add("archive/dev/existing/history/history.json", b"{}")
+    plan = prepare(tmp_path, store)
+    assert not (plan.parent / "public/dev/new").exists()
+    assert (plan.parent / "public/dev/existing/index.html").exists()
 
 
 def test_concurrent_change_between_preflight_and_put_is_not_overwritten(tmp_path, store, monkeypatch):
@@ -516,7 +525,7 @@ def test_interrupted_rollback_resumes_with_completed_operations(tmp_path, store,
     deleted = []
 
     def interrupted_delete(**kwargs):
-        if not kwargs["Key"].endswith(s3.LOCK_NAME):
+        if kwargs["Key"] not in {"archive/" + s3.LOCK_NAME, "archive/" + s3.PARENT_LOCK}:
             if deleted:
                 raise RuntimeError("interrupted rollback")
             deleted.append(kwargs["Key"])
@@ -544,6 +553,60 @@ def test_progress_records_cannot_replace_operation_keys(tmp_path, store):
     with pytest.raises(ValueError, match="Invalid navigation progress"):
         s3.apply_plan(path, store, rollback=True)
     assert store.objects == before
+
+
+def test_group_locks_are_independent_and_invisible_to_plans(store, monkeypatch):
+    from pathlib import Path
+    from s3_tree import directory_listing
+
+    monkeypatch.setenv("ALLURE_HISTORY_LOCK_TIMEOUT", "0")
+    prefix = "archive/"
+    before = s3.inventory(store, "reports", prefix, root=True)
+    listing = directory_listing(store, "reports", prefix, root=True)
+    with s3.publish_lock(store, "reports", prefix, group=Path("dev/a")):
+        with s3.publish_lock(store, "reports", prefix, group=Path("dev/b")):
+            assert s3.inventory(store, "reports", prefix, root=True) == before
+            assert directory_listing(store, "reports", prefix, root=True) == listing
+            with pytest.raises(TimeoutError):
+                with s3.publish_lock(store, "reports", prefix, group=Path("dev/a")):
+                    pytest.fail("acquired occupied group lock")
+    assert s3.inventory(store, "reports", prefix, root=True) == before
+
+
+def test_busy_lock_waits_for_release_and_cannot_delete_a_new_owner(store, monkeypatch):
+    key = "archive/" + s3.LOCK_NAME
+    store.add(key, b"busy")
+    monkeypatch.setenv("ALLURE_HISTORY_LOCK_TIMEOUT", "1")
+    monkeypatch.setattr(s3, "sleep", lambda delay: store.objects.pop(key))
+    with pytest.raises(ClientError, match="PreconditionFailed"):
+        with s3.publish_lock(store, "reports", "archive/"):
+            store.add(key, b"new owner")
+    assert store.objects[key]["body"] == b"new owner"
+
+
+def test_lock_deadline_stops_retries_without_takeover(store, monkeypatch):
+    key = "archive/" + s3.LOCK_NAME
+    store.add(key, b"busy")
+    monkeypatch.setenv("ALLURE_HISTORY_LOCK_TIMEOUT", "2")
+    clock = iter([0, 0.5, 2])
+    monkeypatch.setattr(s3, "monotonic", lambda: next(clock))
+    delays = []
+    monkeypatch.setattr(s3, "sleep", delays.append)
+    calls = []
+    put = store.put_object
+
+    def count_attempts(**kwargs):
+        calls.append(kwargs["Key"])
+        return put(**kwargs)
+
+    monkeypatch.setattr(store, "put_object", count_attempts)
+    with pytest.raises(TimeoutError):
+        with s3.publish_lock(store, "reports", "archive/"):
+            pytest.fail("acquired occupied lock")
+    assert delays == [1]
+    assert calls == [key]
+    assert store.objects[key]["body"] == b"busy"
+    assert not store.writes
 
 
 def test_refresh_migrates_legacy_cache_and_rollback_restores_it(tmp_path, store):
@@ -599,3 +662,217 @@ def test_migration_journal_recovers_a_lost_delete_response(tmp_path, store, monk
     assert cache not in store.objects and s3.load_plan(plan)["version"] > 3
     s3.apply_plan(plan, store, rollback=True)
     assert store.objects == before
+
+
+def scoped(tmp_path, store, target, recursive="false", directory="plan"):
+    return s3.prepare(argparse.Namespace(s3_uri="s3://reports/archive", public_url="https://reports.test",
+                                         public_title="Reports", output_dir=str(tmp_path / directory),
+                                         path=target, recursive=recursive), store)
+
+
+@pytest.mark.parametrize("target", ["", "  ", "../project", "dev/*", "/dev", "dev/latest",
+                                     "dev/b/job_12", "dev/../bad", "dev//a", "dev/evil\\x"])
+def test_scoped_refresh_rejects_bad_path_before_storage(tmp_path, store, target):
+    with pytest.raises(ValueError):
+        scoped(tmp_path, store, target)
+    assert not store.writes and not store.reads and not store.listings
+
+
+def test_point_refresh_reads_and_writes_only_the_project_level(tmp_path, store, monkeypatch):
+    store.add("archive/dev/qa-python/master/job_4/index.html", b"report")
+    store.add("archive/dev/qa-python/main/job_5/index.html", b"report")
+    s3.apply_plan(scoped(tmp_path, store, "dev/qa-python", "true", directory="seed"), store)
+    monkeypatch.setenv("ALLURE_DEFAULT_NS", "main")
+    store.listings.clear()
+    store.reads.clear()
+    store.writes.clear()
+    plan = scoped(tmp_path, store, "dev/qa-python")
+    store.add("archive/unrelated/surprise", b"unrelated edit")
+    before = deepcopy(store.objects)
+    s3.apply_plan(plan, store)
+    assert b"../main/latest/" in store.objects["archive/dev/qa-python/latest/index.html"]["body"]
+    assert store.listings == [("archive/dev/qa-python/", "/")] * 2
+    assert not any("/main/" in k or "/master/" in k for k in store.reads)
+    assert all(k.startswith("archive/dev/qa-python/") or k == "archive/" + s3.PARENT_LOCK for _, k in store.writes)
+    s3.apply_plan(plan, store, rollback=True)
+    assert store.objects == before
+
+
+def test_scoped_refresh_recurses_in_just_the_selected_tree(tmp_path, store):
+    plan = scoped(tmp_path, store, "dev/qa-python", "true")
+    s3.apply_plan(plan, store)
+    assert all(p.startswith("archive/dev/qa-python/") for p, _ in store.listings)
+    assert "archive/dev/qa-python/qa-mdsp-latest/index.html" in store.objects
+    assert "archive/dev/index.html" not in store.objects
+    assert store.objects["archive/index.html"]["body"] == b"old directory index"
+    assert all(k.startswith("archive/dev/qa-python/") for k in store.reads)
+
+
+def test_scoped_refresh_can_finish_when_maintenance_starts_between_groups(tmp_path, store, monkeypatch):
+    store.add("archive/dev/app/master/job_1/index.html", b"report")
+    store.add("archive/dev/app/main/job_2/index.html", b"report")
+    plan = scoped(tmp_path, store, "dev/app", "true")
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
+    gate = "archive/" + s3.LOCK_NAME
+    head = store.head_object
+
+    def start_maintenance(**kwargs):
+        try:
+            return head(**kwargs)
+        finally:
+            if kwargs["Key"] == gate:
+                store.add(gate, b"maintenance")
+
+    monkeypatch.setattr(store, "head_object", start_maintenance)
+    s3.apply_plan(plan, store)
+    assert store.objects[gate]["body"] == b"maintenance"
+    assert all(f"archive/dev/app/{name}/index.html" in store.objects for name in ("master", "main"))
+
+
+def test_point_namespace_and_explicit_root(tmp_path, store):
+    plan = scoped(tmp_path, store, "dev/another-project/feature")
+    s3.apply_plan(plan, store)
+    assert b"job_123" in store.objects["archive/dev/another-project/feature/index.html"]["body"]
+    assert all(p.startswith("archive/dev/another-project/feature/") for p, _ in store.listings)
+    store.listings.clear()
+    plan = scoped(tmp_path, store, "/", directory="root")
+    s3.apply_plan(plan, store)
+    assert set(store.listings) == {("archive/", "/")}
+    assert "archive/dev/index.html" not in store.objects
+
+def test_refresh_will_not_replace_an_active_namespace(tmp_path, store, monkeypatch):
+    from pathlib import Path
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
+    group = "dev/another-project/feature"
+    path = scoped(tmp_path, store, group)
+    with s3.publish_lock(store, "reports", "archive/", group=Path(group)):
+        before = deepcopy(store.objects)
+        with pytest.raises(TimeoutError):
+            s3.apply_plan(path, store)
+        assert store.objects == before
+    s3.apply_plan(path, store)
+    assert "archive/" + group + "/index.html" in store.objects
+
+
+def test_recursive_refresh_preserves_each_project_default(tmp_path, store, monkeypatch):
+    for name in ("master", "main"):
+        store.add(f"archive/dev/app/{name}/job_8/index.html", b"report")
+    monkeypatch.setenv("ALLURE_DEFAULT_NS", "main")
+    plan = scoped(tmp_path, store, "dev/app", "true")
+    s3.apply_plan(plan, store)
+    monkeypatch.setenv("ALLURE_DEFAULT_NS", "master")
+    plan = scoped(tmp_path, store, "dev", "true", directory="refresh")
+    s3.apply_plan(plan, store)
+    assert b"../main/latest/" in store.objects["archive/dev/app/latest/index.html"]["body"]
+    assert b"app/latest/" in store.objects["archive/dev/index.html"]["body"]
+
+
+def test_point_refresh_of_missing_primary_clears_previous_redirect_and_can_rollback(tmp_path, store, monkeypatch):
+    store.add("archive/dev/app/master/job_1/index.html", b"report")
+    s3.apply_plan(scoped(tmp_path, store, "dev/app", "true"), store)
+    alias = "archive/dev/app/latest/index.html"
+    before = deepcopy(store.objects)
+    assert b"../master/latest/" in before[alias]["body"]
+    monkeypatch.setenv("ALLURE_DEFAULT_NS", "absent")
+    path = scoped(tmp_path, store, "dev/app", directory="repair")
+    s3.apply_plan(path, store)
+    assert b"No reports yet" in store.objects[alias]["body"]
+    assert b"refresh" not in store.objects[alias]["body"]
+    s3.apply_plan(path, store, rollback=True)
+    assert store.objects == before
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_refresh_preserves_project_shortcut_without_diagnosing_children(tmp_path, store, mixed):
+    store.add("archive/dev/app/master/job_1/index.html", b"report")
+    if mixed:
+        store.add("archive/dev/master/job_2/index.html", b"direct report")
+    s3.apply_plan(scoped(tmp_path, store, "dev", "true"), store)
+    key = "archive/dev/index.html"
+    assert b'href="app/latest/"' in store.objects[key]["body"]
+    store.listings.clear()
+    store.reads.clear()
+    s3.apply_plan(scoped(tmp_path, store, "dev", directory="point"), store)
+    assert b'href="app/latest/"' in store.objects[key]["body"]
+    assert set(store.listings) == {("archive/dev/", "/")}
+    assert store.reads == [key] or set(store.reads) == {key, "archive/dev/latest/index.html"}
+
+
+def test_parent_point_refresh_does_not_link_an_active_upload(tmp_path, store):
+    from pathlib import Path
+    group = Path("dev/app/master")
+    with s3.publish_lock(store, "reports", "archive/", group=group):
+        store.add("archive/dev/app/master/job_1/data/partial", b"in progress")
+        plan = scoped(tmp_path, store, "dev/app")
+        before = deepcopy(store.objects)
+        with pytest.raises(RuntimeError, match="Publication in progress"):
+            s3.apply_plan(plan, store)
+        assert before == store.objects
+        assert not any(key.startswith("archive/dev/app/master/") for key in store.reads)
+
+
+def test_point_refresh_never_invents_missing_latest_in_a_mixed_directory(tmp_path, store):
+    store.add("archive/dev/app/feature/job_1/index.html", b"feature")
+    store.add("archive/dev/master/job_2/index.html", b"master")
+    s3.apply_plan(scoped(tmp_path, store, "dev", "true"), store)
+    s3.apply_plan(scoped(tmp_path, store, "dev", directory="point"), store)
+    html = store.objects["archive/dev/index.html"]["body"]
+    assert b'href="app/"' in html and b'href="master/latest/"' in html
+    assert b'href="app/latest/"' not in html
+    assert "archive/dev/app/latest/index.html" not in store.objects
+
+
+def test_failed_upload_disappears_between_preview_and_lock_check(tmp_path, store, monkeypatch):
+    from pathlib import Path
+    key = "archive/dev/app/master/job_1/data/partial"
+    store.add(key, b"upload")
+    plan = scoped(tmp_path, store, "dev/app")
+    head = store.head_object
+    lock = s3.group_lock_key("archive/", Path("dev/app/master"))
+
+    def finished(**kwargs):
+        if kwargs["Key"] == lock:
+            store.objects.pop(key)
+        return head(**kwargs)
+
+    monkeypatch.setattr(store, "head_object", finished)
+    with pytest.raises(RuntimeError, match="Source tree changed"):
+        s3.apply_plan(plan, store)
+    assert "archive/dev/app/index.html" not in store.objects
+
+
+def test_point_refresh_does_not_guess_a_redirect_from_names_or_markup(tmp_path, store):
+    store.add("archive/dev/app/master/job_1/index.html", b"report")
+    store.add("archive/dev/app/index.html", b'<a class="latest-report-link" href="master/latest/">')
+    s3.apply_plan(scoped(tmp_path, store, "dev/app"), store)
+    assert b"master/latest/" not in store.objects["archive/dev/app/index.html"]["body"]
+    assert "archive/dev/app/latest/index.html" not in store.objects
+    assert not any("/master/" in key for key in store.reads)
+
+
+def test_point_refresh_will_not_erase_a_legacy_report_row(tmp_path, store):
+    s3.apply_plan(scoped(tmp_path, store, "rc/qa-python/rank", "true"), store)
+    before = deepcopy(store.objects)
+    with pytest.raises(ValueError, match="recursive"):
+        scoped(tmp_path, store, "rc/qa-python/rank", directory="point")
+    assert before == store.objects
+
+
+def test_scoped_override_does_not_change_default_for_unindexed_descendants(tmp_path, store, monkeypatch):
+    for group in ("dev/main", "dev/app/master", "dev/app/main"):
+        store.add(f"archive/{group}/job_1/index.html", b"report")
+    monkeypatch.setenv("ALLURE_DEFAULT_NS", "main")
+    s3.apply_plan(scoped(tmp_path, store, "dev", "true"), store)
+    assert b"../main/latest/" in store.objects["archive/dev/latest/index.html"]["body"]
+    assert b"../master/latest/" in store.objects["archive/dev/app/latest/index.html"]["body"]
+
+
+def test_recursive_refresh_recognizes_a_legacy_dated_namespace(tmp_path, store):
+    group = "dev/app/2025-01-02_00-00-00-abcd"
+    store.add(f"archive/{group}/index.html", b"legacy navigation")
+    store.add(f"archive/{group}/job_5/index.html", b"allure")
+    plan = scoped(tmp_path, store, "dev/app", "true")
+    assert json.loads(plan.read_text())["reports"] == [group + "/job_5"]
+    s3.apply_plan(plan, store)
+    assert store.objects[f"archive/{group}/job_5/index.html"]["body"] == b"allure"
+    assert b"job_5/" in store.objects[f"archive/{group}/latest/index.html"]["body"]

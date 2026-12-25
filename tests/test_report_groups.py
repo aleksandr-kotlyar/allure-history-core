@@ -299,3 +299,62 @@ def test_copy_public_dir_preserves_its_source_and_checks_before_removal(tmp_path
         with pytest.raises((ValueError, RuntimeError)):
             adapter.copy_public_dir()
         assert index.read_text() == "published"
+
+
+@pytest.mark.parametrize("lose_marker", [False, True, "id"])
+def test_pages_reuses_dated_path_and_removes_previous_trend_entry(tmp_path, monkeypatch, lose_marker):
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "result.json").write_text("{}")
+    def generate(command, **kwargs):
+        out = Path(command[4])
+        (out / "history").mkdir(parents=True, exist_ok=True)
+        (out / "widgets").mkdir(exist_ok=True)
+        (out / "index.html").write_text("report")
+        (out / "widgets/summary.json").write_text('{"statistic":{"total":1,"passed":1}}')
+        trend = results / "history/history-trend.json"
+        previous = json.loads(trend.read_text()) if trend.exists() else []
+        (out / "history/history-trend.json").write_text(json.dumps(
+            [json.loads((results / "executor.json").read_text())] + previous))
+    monkeypatch.setattr(allure_history.subprocess, "run", generate)
+    urls = []
+    for sha in ("abcd", "1234"):
+        if urls and lose_marker:
+            marker = next((tmp_path / "public/dev/main").glob("20*/.modified_at"))
+            if lose_marker == "id":
+                marker.write_text(marker.read_text().splitlines()[0])
+            else:
+                marker.unlink()
+        args = build_args(tmp_path, "dev/main", "72", "0")
+        assert allure_history.main(args + ["--report-name-format", "datetime-hash", "--upstream-sha", sha]) == 0
+        urls.append(json.loads((tmp_path / "output.json").read_text())["report_url"])
+    assert urls[0] == urls[1] and urls[0].endswith("-abcd/")
+    assert len(json.loads((tmp_path / "public/dev/main/history/history-trend.json").read_text())) == 1
+
+
+def test_build_report_honours_cli_branding(tmp_path):
+    import subprocess
+    import sys
+    from tests.test_allure_history import fake_allure
+
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results/test-result.json").write_text("{}")
+    subprocess.run([sys.executable, allure_history.__file__, *build_args(tmp_path, "team", "7"),
+                    "--allure-command", str(fake_allure(tmp_path)), "--public-title", "My pages",
+                    "--generator-name", "Local Publisher", "--generator-url", "https://local.test/tool"],
+                   check=True)
+    page = (tmp_path / "public/team/index.html").read_text()
+    assert "My pages" in page and "Local Publisher" in page and "https://local.test/tool" in page
+
+
+@pytest.mark.parametrize("target", ["dev/app", "dev/app/master/extra"])
+def test_pages_refuses_to_overlap_a_namespace_before_generation(tmp_path, target, monkeypatch):
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results/result.json").write_text("{}")
+    report = tmp_path / "public/dev/app/master/job_1"
+    report.mkdir(parents=True)
+    (report / "index.html").write_text("preserved")
+    monkeypatch.setattr(allure_history.subprocess, "run", lambda *a, **k: pytest.fail("Allure invoked"))
+    assert allure_history.main(build_args(tmp_path, target, "3")) == 1
+    assert (report / "index.html").read_text() == "preserved"
+    assert not (tmp_path / "results/executor.json").exists()

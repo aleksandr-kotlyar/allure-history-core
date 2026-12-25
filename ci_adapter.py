@@ -49,12 +49,16 @@ def public_dir_path() -> Path:
     return Path(env_or("ALLURE_HISTORY_PUBLIC_DIR", str(PAGES_PUBLIC_DIR)))
 
 
-def output_value(key: str) -> str:
+def output_data() -> dict[str, object]:
     try:
         data = json.loads(output_file_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ""
-    value = data.get(key) if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def output_value(key: str) -> str:
+    value = output_data().get(key)
     return value if isinstance(value, str) else ""
 
 
@@ -113,7 +117,7 @@ def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
 def report_command(
     *, provider: str, ci_name: str, branch: str, job_id: str, modified_at: str,
     base_url: str, build_url: str, build_name: str, version: str, version_url: str,
-    public_dir: Path | None, public_title: str, skip_index: bool,
+    public_dir: Path | None, public_title: str, skip_index: bool, snapshot_name: str = "",
 ) -> list[str]:
     group = report_group(branch)
     print(f"Building Allure report for group '{group.as_posix()}', job '{job_id}'.")
@@ -132,7 +136,7 @@ def report_command(
         "--build-url", build_url,
         "--build-name", build_name,
         "--modified-at", modified_at,
-        "--reports-to-keep", env_or("REPORTS_TO_KEEP", str(DEFAULT_REPORTS_TO_KEEP)),
+        "--reports-to-keep", "0" if skip_index else env_or("REPORTS_TO_KEEP", str(DEFAULT_REPORTS_TO_KEEP)),
         "--public-title", public_title or generator,
         "--publisher-title", f"Allure History {provider}",
         "--pages-name", f"{provider} Pages",
@@ -147,6 +151,11 @@ def report_command(
         command.extend(["--group-path", group.as_posix()])
     if skip_index:
         command.append("--skip-index")
+    if snapshot_name:
+        command.extend(["--snapshot-name", snapshot_name])
+    elif not skip_index and os.environ.get("ALLURE_REPORT_NAME_FORMAT"):
+        command.extend(["--report-name-format", os.environ["ALLURE_REPORT_NAME_FORMAT"],
+                        "--upstream-sha", os.environ.get("ALLURE_UPSTREAM_SHA", "")])
     return command
 
 

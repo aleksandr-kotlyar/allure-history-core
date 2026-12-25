@@ -12,7 +12,7 @@ from urllib.parse import quote, urlsplit
 
 from allure_cli import allure_command
 from prune_reports import DEFAULT_REPORTS_TO_KEEP, check_retention, prune_reports
-from report_paths import check_disjoint, path_segment, public_report_url, report_group_path
+from report_paths import DATED_REPORT, select_report_name, check_disjoint, path_segment, public_report_url, report_group_path
 from smoke_public_pages import (
     DEFAULT_ATTEMPTS,
     DEFAULT_DELAY_SECONDS,
@@ -184,7 +184,7 @@ def build_report(args: argparse.Namespace) -> int:
 
     validate_retention(args.reports_to_keep)
     configure_branding(args)
-    from generate_index import is_indexable_folder, read_report_summary
+    from generate_index import is_indexable_folder, read_report_summary, validate_namespace
 
     group_path = report_group_path(args.group_path, args.environment, args.branch)
     report_id = path_segment(args.report_id, "--report-id")
@@ -192,9 +192,18 @@ def build_report(args: argparse.Namespace) -> int:
     results_dir = Path(args.results_dir).resolve()
     public_dir = Path(args.public_dir).resolve()
     work_dir = Path(args.work_dir).resolve()
-    report_name = f"job_{report_id}"
-    generated_report_dir = work_dir / report_name
+    from generate_index import dated_report_id
+
     group_dir = public_dir / group_path
+    if args.snapshot_name:
+        if not args.skip_index or not DATED_REPORT.fullmatch(args.snapshot_name):
+            raise ValueError("Expected a reserved timestamp for S3 publication")
+        report_name = args.snapshot_name
+    else:
+        entries = {p.name for p in group_dir.iterdir()} if group_dir.is_dir() else set()
+        report_name = select_report_name(report_id, args.report_name_format, args.upstream_sha,
+                                         entries, lambda name: dated_report_id(group_dir / name))
+    generated_report_dir = work_dir / report_name
     history_dir = group_dir / "history"
 
     check_disjoint(generated_report_dir, public_dir)
@@ -206,6 +215,8 @@ def build_report(args: argparse.Namespace) -> int:
         current /= part
         if current.is_symlink() or (current.exists() and not is_indexable_folder(current)):
             raise ValueError(f"Report group must use directories outside existing reports: {current}")
+
+    validate_namespace(public_dir, group_path)
 
     if not results_dir.is_dir() or not any(
         entry.name not in {"executor.json", "history"} for entry in results_dir.iterdir()
@@ -250,7 +261,12 @@ def build_report(args: argparse.Namespace) -> int:
 
     snapshot_dir = group_dir / report_name
     modified_at = args.modified_at or utc_timestamp()
-    (generated_report_dir / ".modified_at").write_text(f"{modified_at}\n", encoding="utf-8")
+    marker = f"{modified_at}\n"
+    if DATED_REPORT.fullmatch(report_name):
+        # The first line remains the timestamp for older readers. Refresh can
+        # reconstruct retry identity without reading attachments or trend data.
+        marker += f"report_id={report_id}\n"
+    (generated_report_dir / ".modified_at").write_text(marker, encoding="utf-8")
     check_retention(group_dir, generated_report_dir, args.reports_to_keep)
     if snapshot_dir.exists():
         shutil.rmtree(snapshot_dir)
@@ -264,12 +280,12 @@ def build_report(args: argparse.Namespace) -> int:
     else:
         history_dir.mkdir(parents=True)
 
-    update_modified_at(group_dir, public_dir, modified_at)
     prune_reports(group_dir, args.reports_to_keep)
 
     from generate_index import index_tree
 
     if not args.skip_index:
+        update_modified_at(group_dir, public_dir, modified_at)
         index_tree(public_dir)
 
     result = {
@@ -316,7 +332,7 @@ def http_base_url(value: str) -> str:
     return value.rstrip("/")
 
 
-def index_reports(args: argparse.Namespace, *, static_parents: bool = False) -> int:
+def index_reports(args: argparse.Namespace) -> int:
     import generate_index
 
     source = Path(args.public_dir).resolve()
@@ -332,8 +348,7 @@ def index_reports(args: argparse.Namespace, *, static_parents: bool = False) -> 
     previous_title = generate_index.PUBLIC_TITLE
     try:
         generate_index.PUBLIC_TITLE = args.public_title
-        generate_index.index_tree(source, output_dir=output, report_base_url=base_url,
-                                  static_parents=static_parents)
+        generate_index.index_tree(source, output_dir=output, report_base_url=base_url)
     finally:
         generate_index.PUBLIC_TITLE = previous_title
     return 0
@@ -360,6 +375,9 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--branch", default="")
     build.add_argument("--group-path", default="", help="Relative report group; defaults to environment/branch.")
     build.add_argument("--report-id", required=True)
+    build.add_argument("--report-name-format", choices=("job", "datetime", "datetime-hash"), default="job")
+    build.add_argument("--upstream-sha", default="")
+    build.add_argument("--snapshot-name", default="", help=argparse.SUPPRESS)
     build.add_argument("--pages-base-url", required=True)
     build.add_argument("--ci-name", required=True)
     build.add_argument("--ci-type", required=True)

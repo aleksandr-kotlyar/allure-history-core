@@ -7,25 +7,33 @@ from io import BytesIO
 import json
 from pathlib import Path
 
+from report_paths import DATED_REPORT, select_report_name
+
 from botocore.exceptions import ClientError
 
 import generate_index as gui
-from prune_reports import job_id as retention_id
+from generate_index import read_inline
 
 
 LOCK_NAME = ".allure-history-index.lock"
 LOCK_DIR = ".allure-history-locks"
 GROUP_LOCKS = LOCK_DIR + "/groups/"
+MAX_SUMMARY_BYTES = 2_000_000
+MAX_NAVIGATION_BYTES = gui.MAX_NAVIGATION_BYTES
+MAX_TIMESTAMP_BYTES = 64_000
 
 
-def object_exists(client, bucket, key):
+class IndexChanged(RuntimeError):
+    """An index changed without accompanying navigation metadata."""
+
+
+def head_if_present(client, bucket, key):
     try:
-        client.head_object(Bucket=bucket, Key=key)
+        return client.head_object(Bucket=bucket, Key=key)
     except ClientError as error:
-        if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
-            return False
+        if error.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+            return None
         raise
-    return True
 
 
 def relative_key(key: str) -> str:
@@ -36,7 +44,7 @@ def relative_key(key: str) -> str:
     return key
 
 
-def inventory(client, bucket: str, prefix: str, *, include_markers: bool = False, root: bool = False) -> dict:
+def inventory(client, bucket: str, prefix: str, *, include_markers: bool = False, root=False) -> dict:
     objects = {}
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for item in page.get("Contents", []):
@@ -51,20 +59,24 @@ def inventory(client, bucket: str, prefix: str, *, include_markers: bool = False
     return objects
 
 
-def directory_listing(client, bucket: str, prefix: str) -> tuple[dict, set[str]]:
+def directory_listing(client, bucket: str, prefix: str, *, raw=False, root=False) -> tuple[dict, set[str]]:
     """List one level; S3 collapses report assets into CommonPrefixes."""
     files, folders = {}, set()
     pages = client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix, Delimiter="/")
     for page in pages:
         for item in page.get("Contents", []):
             key = item["Key"][len(prefix):]
-            if key and not key.endswith("/"):
+            if raw and not key:
+                files[key] = item
+            elif key and not key.endswith("/") and not (root and key == LOCK_NAME):
                 files[relative_key(key)] = item
         for item in page.get("CommonPrefixes", []):
             key = relative_key(item["Prefix"][len(prefix):].removesuffix("/"))
             if "/" in key:
                 raise ValueError(f"Expected one directory level: {key!r}")
             folders.add(key)
+    if root:
+        folders.discard(LOCK_DIR)
     return files, folders
 
 
@@ -73,32 +85,13 @@ def listing_version(listing: tuple[dict, set[str]]) -> tuple:
     return sorted((key, item["ETag"]) for key, item in files.items()), sorted(folders)
 
 
-MAX_NAVIGATION_BYTES = 32_000_000
-
-
-def read_inline(stream) -> bytes | None:
-    # The marker precedes all variable content. Stop before buffering a large table.
-    _, marker, start = stream.read(512).partition(gui.NAVIGATION_TAG.encode())
-    if not marker:
-        return None
-    data = bytearray(start)
-    closing = b"</script>"
-    end = data.find(closing)
-    while end < 0:
-        if len(data) > MAX_NAVIGATION_BYTES + len(closing):
-            raise ValueError("Oversized embedded navigation metadata")
-        chunk = stream.read(8192)
-        if not chunk:
-            raise ValueError("Incomplete embedded navigation metadata")
-        offset = len(data) - len(closing) + 1
-        data.extend(chunk)
-        end = data.find(closing, max(0, offset))
-    return bytes(data[:end])
-
-
 def valid_row(row: object) -> bool:
-    if (not isinstance(row, dict) or not isinstance(row.get("modified_at"), str)
-            or not gui.parse_modified_at(row["modified_at"])
+    return (valid_summary(row) and isinstance(row.get("modified_at"), str)
+            and gui.parse_modified_at(row["modified_at"]) is not None)
+
+
+def valid_summary(row: object) -> bool:
+    if (not isinstance(row, dict) or not isinstance(row.get("report_id", ""), str)
             or "statistic" not in row or "duration" not in row):
         return False
     counts, duration = row["statistic"], row["duration"]
@@ -114,7 +107,10 @@ def restore_row(report: Path, row: dict) -> None:
     """Give the existing renderer the same local inputs as live discovery."""
     (report / "widgets").mkdir(parents=True, exist_ok=True)
     (report / gui.INDEX_FILENAME).touch()
-    (report / gui.MODIFIED_AT_FILENAME).write_text(row["modified_at"], encoding="utf-8")
+    marker = row["modified_at"] if isinstance(row.get("modified_at"), str) else ""
+    if row.get("report_id"):
+        marker += "\nreport_id=" + row["report_id"]
+    (report / gui.MODIFIED_AT_FILENAME).write_text(marker, encoding="utf-8")
     if row["statistic"] is not None:
         summary = {"statistic": row["statistic"], "time": {"duration": row["duration"]}}
         (report / gui.SUMMARY_FILENAME).write_text(json.dumps(summary), encoding="utf-8")
@@ -123,21 +119,23 @@ def restore_row(report: Path, row: dict) -> None:
 class SparseTree:
     """Materialize small metadata and remember exactly which sources were read.
 
-    List the target group first. Only registering a new group requires its
-    ancestors and their neighbours.
+    Only new groups and migrations require parent listings. Other subtrees
+    need only their cached latest-report pointer. Legacy subtrees are discovered
+    once with delimiter listings, without reading report HTML or attachments.
     """
 
     def __init__(self, client, bucket: str, prefix: str, public: Path, group: Path,
-                 report_name: str, keep: int):
+                 report_name: str):
         self.client, self.bucket, self.prefix = client, bucket, prefix
         self.public, self.group = public, group
-        self.report_name, self.keep = report_name, keep
+        self.report_name = report_name
         self.listings = {}
         self.metadata_etags = {}
+        self.navigation_bytes = {}
+        self.rows = {}
+        self.page_headers = {}
+        self.defaults = {}
         self.cache_folders = set()
-        self.expired = set()
-        self.retry_page = None
-        self.registered = False
         self.force = {group}
 
     def key(self, folder: Path, name: str = "") -> str:
@@ -162,46 +160,13 @@ class SparseTree:
             raise ValueError(f"S3 navigation metadata is too large: {key}")
         return data
 
-    def head_entry_page(self, folder: Path) -> dict | None:
+    def has_entry_page(self, folder: Path) -> bool:
         key = self.key(folder, gui.INDEX_FILENAME)
-        try:
-            response = self.client.head_object(Bucket=self.bucket, Key=key)
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
-                return None
-            raise
-        self.metadata_etags[key] = response["ETag"]
-        return response
-
-    def group_rows(self, files: dict, folders: set[str]) -> dict:
-        page = files.get(gui.INDEX_FILENAME)
-        if not page:
-            return {}
-        key = self.key(self.group, gui.INDEX_FILENAME)
-        response = self.client.get_object(Bucket=self.bucket, Key=key)
-        with closing(response["Body"]) as stream:
-            # check_unchanged re-lists the group, including this ETag.
-            if response["ETag"] != page["ETag"]:
-                raise RuntimeError("S3 navigation changed while reading the index; refusing to publish")
-            html = stream.read() if self.report_name in folders else None
-            try:
-                data = read_inline(BytesIO(html) if html is not None else stream)
-                record = json.loads(data) if data else None
-            except ValueError:
-                return {}
-        if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1:
-            return {}
-        rows = record.get("reports")
-        if not isinstance(rows, dict):
-            return {}
-        self.registered = bool(rows.keys() & folders)
-        if html is not None and self.report_name in rows:
-            # Invalidate just this row before overwriting a snapshot. A failed
-            # retry must not leave the old statistics in use for the next job.
-            del rows[self.report_name]
-            self.retry_page = {"Key": key, "IfMatch": page["ETag"],
-                               "Body": html.replace(data, gui.encode_navigation(record).encode(), 1)}
-        return {name: row for name, row in rows.items() if valid_row(row)}
+        entry = head_if_present(self.client, self.bucket, key)
+        if entry is None:
+            return False
+        self.metadata_etags[key] = entry["ETag"]
+        return True
 
     def restore_cached(self, folder: Path) -> bool:
         if folder.name.startswith(gui.JOB_PREFIX) or gui.report_datetime(folder) is not None:
@@ -210,9 +175,12 @@ class SparseTree:
         try:
             data = self.read_metadata(key, inline=True)
             if key not in self.metadata_etags:
-                # A first upload is visible before registration. Leave the
-                # unfinished group out of both the index and legacy repair.
-                return object_exists(self.client, self.bucket, self.prefix + GROUP_LOCKS + folder.as_posix())
+                # A sibling may have staged files but not yet committed its first report.
+                if head_if_present(self.client, self.bucket, self.prefix + GROUP_LOCKS + folder.as_posix()):
+                    local = self.public / folder
+                    local.rmdir()
+                    return True
+                return False
             if data is not None:
                 record = json.loads(data)
         except ValueError:
@@ -226,31 +194,27 @@ class SparseTree:
         if not isinstance(record, dict) or record.get("version") != 1:
             raise ValueError(f"Unsupported S3 navigation metadata: {folder}")
         local = self.public / folder
-        modified = record.get("modified_at", "")
-        if not isinstance(modified, str):
+        if not isinstance(record.get("modified_at", ""), str):
             raise ValueError(f"Invalid modification time in S3 navigation metadata: {folder}")
+        if record.get("default_namespace") and self.has_entry_page(folder / gui.LATEST_DIRNAME):
+            (local / gui.LATEST_DIRNAME).mkdir(exist_ok=True)
+            (local / gui.LATEST_DIRNAME / gui.INDEX_FILENAME).touch()
         latest = record.get("latest")
         if latest is not None:
             if (not isinstance(latest, dict) or not isinstance(latest.get("path"), str)
-                    or not isinstance(latest.get("modified_at"), str)):
+                    or not isinstance(latest.get("modified_at", ""), str)):
                 raise ValueError(f"Invalid latest report in S3 navigation metadata: {folder}")
             path = Path(relative_key(latest["path"]))
             if any(part in gui.HIDDEN_INDEX_ENTRIES for part in path.parts):
                 raise ValueError(f"Invalid latest report path in S3 navigation metadata: {folder}")
-            # Static parents depend on stable links. The neighbour may
-            # replace its redirect and expire the cached job at any time.
-            alias = folder / path.parent / gui.LATEST_DIRNAME
-            if not self.head_entry_page(alias):
+            if path.name.startswith("job_") and not self.has_entry_page(folder / path):
                 return False
-            self.metadata_etags[key] = None
-            self.metadata_etags[self.key(alias, gui.INDEX_FILENAME)] = None
-            self.metadata_etags.pop(self.key(folder, gui.NAVIGATION_METADATA_FILENAME), None)
+            if not self.has_entry_page(folder / path.parent / gui.LATEST_DIRNAME):
+                return False
+            # A cached sibling only needs an entry page for its stable latest/ link.
             report = local / path
             (report / "widgets").mkdir(parents=True, exist_ok=True)
             (report / gui.INDEX_FILENAME).touch()
-            (report / gui.MODIFIED_AT_FILENAME).write_text(latest["modified_at"], encoding="utf-8")
-        local.mkdir(parents=True, exist_ok=True)
-        (local / gui.MODIFIED_AT_FILENAME).write_text(modified, encoding="utf-8")
         return True
 
     def missing_navigation(self) -> list[Path]:
@@ -260,142 +224,218 @@ class SparseTree:
             files, _ = self.listings[folder]
             local = self.public / folder
             if gui.INDEX_FILENAME not in files:
-                # A page below an untouched legacy parent may not be linked yet.
                 if folder.parent not in linked:
                     continue
-                pages.append(gui.index_folder(local, root=self.public, static_parents=True))
+                pages.append(gui.index_folder(local, root=self.public))
                 linked.add(folder)
             else:
-                gui.generate_latest_alias(local, root=self.public)
+                latest = min((p for p in gui.iter_entries(local) if gui.is_report_folder(p)),
+                             key=gui.entry_sort_key, default=None)
+                gui.generate_latest_alias(local, latest, root=self.public)
             alias = local / gui.LATEST_DIRNAME
-            if (alias / gui.INDEX_FILENAME).is_file() and not self.head_entry_page(folder / gui.LATEST_DIRNAME):
+            if (alias / gui.INDEX_FILENAME).is_file() and not self.has_entry_page(folder / gui.LATEST_DIRNAME):
                 pages.append(alias / gui.INDEX_FILENAME)
         return pages
 
-    def list_folder(self, folder: Path) -> tuple[dict, set[str]]:
-        files, folders = directory_listing(self.client, self.bucket, self.key(folder).rstrip("/") + "/")
-        if folder == Path():
-            files.pop(LOCK_NAME, None)
-            folders.discard(LOCK_DIR)
-        return files, folders
-
-    def restore_group(self, listing) -> None:
-        root = Path(self.prefix.rstrip("/"))
-        if gui.job_id(root) is not None or gui.report_datetime(root) is not None:
-            raise ValueError("--s3-uri must select a navigation root, not an Allure report")
-        self.restore_folder(self.group, listing)
-        files, folders = self.listings[self.group]
-        if self.registered:
-            return
-        # Older indexes may have no rows. A folder marker alone is not a redirect.
-        if (gui.INDEX_FILENAME in files and gui.LATEST_DIRNAME in folders
-                and self.head_entry_page(self.group / gui.LATEST_DIRNAME)):
-            self.registered = True
-
-    def validate_parent_paths(self) -> dict:
-        indexes = {}
-        for folder in self.group.parents:
-            files, folders = self.list_folder(folder)
-            if gui.INDEX_FILENAME in files and folders & {"widgets", "data"}:
-                raise ValueError("--s3-uri and report group must select a navigation root, not an Allure report")
-            indexes[folder] = files.get(gui.INDEX_FILENAME, {}).get("ETag")
-        return indexes
-
-    def check_parent_indexes(self, previous: dict) -> None:
-        for folder, etag in previous.items():
-            current = self.listings[folder][0].get(gui.INDEX_FILENAME, {}).get("ETag")
-            if current == etag:
-                continue
-            # A sibling may have registered during generation. Only a Core
-            # directory index is an expected replacement.
-            data = self.read_metadata(self.key(folder, gui.INDEX_FILENAME), inline=True)
-            record = json.loads(data) if data else None
-            if not (isinstance(record, dict) and record.get("version") == 1
-                    and record.get("reports") == {} and record.get("latest") is None):
-                raise RuntimeError("S3 navigation changed during generation; refusing to publish")
-
-    def restore_parents(self) -> None:
-        self.force.update(self.group.parents)
-        for folder in reversed(self.group.parents):
-            if folder not in self.listings:
-                self.restore_folder(folder)
-
-    def restore_folder(self, folder: Path, listing=None) -> None:
-        local = self.public / folder
-        if folder not in self.force and self.restore_cached(folder):
-            return
-        local.mkdir(parents=True, exist_ok=True)
-        if listing is None:
-            listing = self.list_folder(folder)
+    def list_folder(self, folder: Path):
+        listing = directory_listing(self.client, self.bucket, self.key(folder).rstrip("/") + "/", root=not folder.parts)
         self.listings[folder] = listing
         files, folders = listing
         scope = Path(self.prefix.rstrip("/")) if folder == Path() else folder
-        is_report = (gui.job_id(scope) is not None or gui.report_datetime(scope) is not None
+        is_report = ((gui.report_name(scope) and not any(gui.report_name(Path(p)) for p in folders))
                      or (gui.INDEX_FILENAME in files and bool(folders & {"widgets", "data"})))
+        if is_report and folder in self.force:
+            raise ValueError("--s3-uri and report group must select a navigation root, not an Allure report")
+        return files, folders, is_report
+
+    def read_rows(self, folder: Path) -> dict:
+        page = self.listings[folder][0].get(gui.INDEX_FILENAME)
+        if not page:
+            return {}
+        key = self.key(folder, gui.INDEX_FILENAME)
+        version = key, page["ETag"]
+        if version not in self.navigation_bytes:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+            with closing(response["Body"]) as stream:
+                if response["ETag"] != page["ETag"]:
+                    raise IndexChanged(f"S3 navigation changed while reading the index: {key}")
+                self.navigation_bytes[version] = stream.read()
+                self.page_headers[version] = response
+        if version not in self.rows:
+            self.rows[version] = self.parse_rows(folder, self.navigation_bytes[version])
+        return self.rows[version]
+
+    def parse_rows(self, folder, page):
+        try:
+            data = read_inline(BytesIO(page))
+            record = json.loads(data) if data else None
+        except ValueError:
+            return {}
+        if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1:
+            return {}
+        if record.get("default_namespace"):
+            self.defaults[folder] = gui.default_namespace(record["default_namespace"])
+        rows = record.get("reports")
+        if not isinstance(rows, dict):
+            return {}
+        return {name: row for name, row in rows.items() if valid_row(row)
+                and ("report_id" in row or not DATED_REPORT.fullmatch(name))}
+
+    def select_snapshot(self, report_id, fmt, sha):
+        files, folders = self.listings[self.group]
+        rows = self.read_rows(self.group)
+
+        def previous_id(name):
+            if name in rows:
+                return rows[name]["report_id"]
+            path = self.group / name
+            if name not in folders or not self.has_entry_page(path):
+                return None
+            raw = self.read_metadata(self.key(path, gui.MODIFIED_AT_FILENAME), MAX_TIMESTAMP_BYTES)
+            return gui.report_id_from_marker((raw or b"").decode())
+
+        self.report_name = select_report_name(report_id, fmt, sha, folders | files.keys(), previous_id)
+        return self.report_name
+
+    def visible_entries(self, folder: Path) -> dict:
+        """Use only names from S3. Uncached job prefixes need a completion check."""
+        _, folders = self.listings[folder]
+        rows = self.read_rows(folder)
+        entries = {}
+        for name in folders - gui.HIDDEN_INDEX_ENTRIES:
+            if folder / name in self.force:
+                entries[name] = None
+            elif (name in rows or not (name.startswith("job_") or DATED_REPORT.fullmatch(name))
+                  or self.has_entry_page(folder / name)):
+                entries[name] = rows.get(name)
+        if folder != self.group:
+            return entries
+
+        if entries.pop(self.report_name, None) is not None:
+            self.has_entry_page(folder / self.report_name)
+        return entries
+
+    def preflight(self) -> None:
+        """Check mutable entries and record versions for uncached reports."""
+        if self.group not in self.listings:
+            self.list_folder(self.group)
+        files, folders = self.listings[self.group]
+        if not self.read_rows(self.group) and not (
+                gui.INDEX_FILENAME in files and gui.LATEST_DIRNAME in folders
+                and self.has_entry_page(self.group / gui.LATEST_DIRNAME)):
+            # An existing legacy page and its redirect also prove registration.
+            for parent in self.group.parents:
+                self.force.add(parent)
+                self.list_folder(parent)
+        for name, row in self.visible_entries(self.group).items():
+            if row is not None or not name.startswith("job_"):
+                continue
+            folder = self.group / name
+            files, _, is_report = self.list_folder(folder)
+            # For retained jobs the listing now guards both entry and timestamp.
+            # Keep the separate ETags for live retries.
+            entry = self.key(folder, gui.INDEX_FILENAME)
+            if self.metadata_etags.pop(entry) != files.get(gui.INDEX_FILENAME, {}).get("ETag"):
+                raise RuntimeError(f"S3 report changed during selection: {entry}")
+            if files.get(gui.MODIFIED_AT_FILENAME, {}).get("Size", 0) > MAX_TIMESTAMP_BYTES:
+                raise ValueError(f"S3 navigation metadata is too large: {folder}")
+            if is_report:
+                key = self.key(folder, gui.SUMMARY_FILENAME)
+                summary = head_if_present(self.client, self.bucket, key)
+                if summary:
+                    if summary.get("ContentLength", summary.get("Size", 0)) > MAX_SUMMARY_BYTES:
+                        raise ValueError(f"S3 navigation metadata is too large: {key}")
+                    self.metadata_etags[key] = summary["ETag"]
+
+    def check_index(self, folder: Path, before: dict, current: dict) -> None:
+        page = current.get(gui.INDEX_FILENAME)
+        if before.get(gui.INDEX_FILENAME, {}).get("ETag") == (page or {}).get("ETag"):
+            return
+        if folder in self.group.parents and not current:
+            # Cleanup may retire an empty parent while a new sibling is being
+            # generated. Registration rebuilds it under the structural lock.
+            return
+        if page:
+            key = self.key(folder, gui.INDEX_FILENAME)
+            try:
+                raw = self.read_metadata(key, inline=True)
+                if raw and json.loads(raw).get("version") == 1:
+                    return
+            except (ValueError, AttributeError):
+                pass
+        if (page and gui.INDEX_FILENAME not in before and gui.NAVIGATION_METADATA_FILENAME not in before
+                and gui.NAVIGATION_METADATA_FILENAME in current):
+            return
+        raise IndexChanged(f"Unmanaged S3 navigation changed at index: {self.key(folder, gui.INDEX_FILENAME)}")
+
+    def restore(self) -> None:
+        before = self.listings
+        self.listings = {}
+        self.restore_folder(Path() if Path() in self.force else self.group)
+        # Missing groups still need live listings and metadata for their parents.
+        for folder in sorted(self.force, key=lambda value: len(value.parts)):
+            if folder not in self.listings:
+                self.restore_folder(folder)
+            if folder in before:
+                self.check_index(folder, before[folder][0], self.listings[folder][0])
+
+        # New groups are restored under the structural lock, after any
+        # concurrent parent or child registration has become visible.
+        gui.validate_namespace(self.public, self.group)
+
+    def restore_folder(self, folder: Path) -> None:
+        local = self.public / folder
+        local.mkdir(parents=True, exist_ok=True)
+        if (folder not in self.force and gui.job_id(folder) is None
+                and not gui.report_datetime(folder) and self.restore_cached(folder)):
+            return
+        files, _, is_report = self.list_folder(folder)
         if is_report:
-            if folder in self.force:
-                raise ValueError("--s3-uri and report group must select a navigation root, not an Allure report")
             (local / "widgets").mkdir(exist_ok=True)
             (local / gui.INDEX_FILENAME).touch()
-            summary = self.read_metadata(self.key(folder, gui.SUMMARY_FILENAME))
+            summary = self.read_metadata(self.key(folder, gui.SUMMARY_FILENAME), MAX_SUMMARY_BYTES)
             if summary is not None:
                 (local / gui.SUMMARY_FILENAME).write_bytes(summary)
-        else:
-            self.cache_folders.add(folder)
-            for name in files.keys() - gui.HIDDEN_INDEX_ENTRIES:
-                (local / name).touch()
-
-        if gui.MODIFIED_AT_FILENAME in files:
-            data = self.read_metadata(self.key(folder, gui.MODIFIED_AT_FILENAME), 64_000)
-            if data is not None:
-                (local / gui.MODIFIED_AT_FILENAME).write_bytes(data)
-        if is_report:
+            if gui.MODIFIED_AT_FILENAME in files:
+                data = self.read_metadata(self.key(folder, gui.MODIFIED_AT_FILENAME), MAX_TIMESTAMP_BYTES)
+                if data is not None:
+                    (local / gui.MODIFIED_AT_FILENAME).write_bytes(data)
             if not gui.read_modified_at(local) and gui.INDEX_FILENAME in files:
                 (local / gui.MODIFIED_AT_FILENAME).write_text(files[gui.INDEX_FILENAME]["LastModified"].isoformat())
             return
 
-        # Only live prefixes can supply names. Cached rows represent completed
-        # snapshots. New or uncached jobs still need their entry page checked.
-        rows = self.group_rows(files, folders) if folder == self.group else {}
-        folders = {name for name in folders
-                   if name in rows or not name.startswith("job_") or self.head_entry_page(folder / name)}
-        if folder == self.group and self.keep > 0:
-            jobs = sorted({name for name in folders if name.startswith("job_")} | {self.report_name},
-                          key=lambda name: (retention_id(Path(name)), name))
-            self.expired = set(jobs[:-self.keep])
-            if self.report_name in self.expired:
-                raise ValueError("The new report ID falls outside REPORTS_TO_KEEP; use a newer unique ID")
-        for name in sorted(folders - gui.HIDDEN_INDEX_ENTRIES):
-            child = folder / name
-            if child == self.group:
-                continue  # Already restored before walking the parents.
-            if folder == self.group and (name in self.expired or name == self.report_name):
-                # S3 has already selected its ID window. Only surviving jobs
-                # should participate in the local time-based retention check.
-                continue
-            if name in rows:
-                restore_row(local / name, rows[name])
-            else:
-                self.restore_folder(child)
+        self.cache_folders.add(folder)
+        for name in files.keys() - gui.HIDDEN_INDEX_ENTRIES:
+            (local / name).touch()
 
-        # Do not publish empty links for subtrees containing only active
-        # first uploads or unfinished snapshots. Only the local stub is removed.
-        if (folder not in self.force and not files and listing[1] - gui.HIDDEN_INDEX_ENTRIES
-                and not any(local.iterdir())):
+        # Prefixes appear as soon as the first asset lands. The entry page
+        # is uploaded last and marks completion of a new snapshot.
+        for name, row in sorted(self.visible_entries(folder).items()):
+            if row is None:
+                self.restore_folder(folder / name)
+            else:
+                restore_row(local / name, row)
+
+        # A first upload can expose both assets and trends before its entry
+        # page. Drop empty ancestors too, but keep established history groups.
+        original = self.listings[folder][1]
+        if (folder not in self.force and not files and ".history" not in original
+                and original != {"history"} and not any(local.iterdir())):
             local.rmdir()
             self.cache_folders.remove(folder)
-            del self.listings[folder]
 
     def check_unchanged(self) -> None:
         for folder, before in self.listings.items():
-            current = self.list_folder(folder)
-            if folder in self.group.parents:
-                # A sibling may have begun uploading since the parent LIST.
-                for name in current[1] - before[1]:
-                    if not object_exists(self.client, self.bucket, self.key(folder / name, gui.INDEX_FILENAME)):
-                        current[1].remove(name)
+            current = directory_listing(self.client, self.bucket, self.key(folder).rstrip("/") + "/", root=not folder.parts)
+            if folder in self.force:
+                files, folders = current
+                self.check_index(folder, before[0], files)
+                self.listings[folder] = current
+                if folder == self.group and any(name.startswith("job_") or DATED_REPORT.fullmatch(name)
+                                                for name in folders ^ before[1]):
+                    raise RuntimeError("S3 report set changed during generation")
+                continue
             if listing_version(current) != listing_version(before):
-                raise RuntimeError("S3 navigation changed during generation; refusing to publish")
+                raise RuntimeError("S3 report changed during generation; refusing to publish")
         for key, etag in self.metadata_etags.items():
-            condition = {"IfMatch": etag} if etag is not None else {}
-            self.client.head_object(Bucket=self.bucket, Key=key, **condition)
+            self.client.head_object(Bucket=self.bucket, Key=key, IfMatch=etag)

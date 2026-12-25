@@ -1,5 +1,8 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 import gitlab_adapter
 
@@ -389,7 +392,7 @@ def run_comment_with_paged_notes(monkeypatch, second_page):
         "ALLURE_HISTORY_TOKEN": "test-token",
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(gitlab_adapter, "report_url", lambda: "https://reports.test/")
+    monkeypatch.setattr(gitlab_adapter, "report_url", lambda: "https://reports.test/dev/app/main/job_99/")
     monkeypatch.setattr(gitlab_adapter, "summary_path", lambda: Path("absent.json"))
     writes = []
 
@@ -402,7 +405,7 @@ def run_comment_with_paged_notes(monkeypatch, second_page):
         if "page=2" in url:
             return second_page
         assert "page=3" not in url
-        foreign = {"id": 500, "author": {"id": 7}, "body": "[Allure report](old)"}
+        foreign = {"id": 500, "author": {"id": 7}, "body": "[Allure report](https://reports.test/dev/app/main/job_1/)"}
         return 200, [foreign] + [{"id": i, "body": "Review"} for i in range(99)]
 
     monkeypatch.setattr(gitlab_adapter, "gitlab_api_request", request)
@@ -411,7 +414,7 @@ def run_comment_with_paged_notes(monkeypatch, second_page):
 
 
 def test_comment_updates_own_note_after_a_full_page_of_newer_notes(monkeypatch):
-    note = {"id": 12, "author": {"id": 42}, "body": "[Allure report](old)"}
+    note = {"id": 12, "author": {"id": 42}, "body": "[Allure report](https://reports.test/dev/app/main/job_1/)"}
     assert run_comment_with_paged_notes(monkeypatch, (200, [note])) == [("PUT", "12")]
 
 
@@ -421,3 +424,77 @@ def test_comment_skips_creation_when_a_later_page_is_unavailable(monkeypatch):
 
 def test_comment_creates_one_note_after_checking_the_last_page(monkeypatch):
     assert run_comment_with_paged_notes(monkeypatch, (200, [])) == [("POST", "notes")]
+
+
+def test_pages_rejects_outer_spaces_before_preparing_storage(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "dev/qa ")
+    monkeypatch.setattr(gitlab_adapter, "ensure_publish_runtime_available", lambda: None)
+    monkeypatch.setattr(gitlab_adapter, "prepare_pages_worktree", lambda: pytest.fail("unexpected checkout"))
+    with pytest.raises(ValueError, match="group-path"):
+        gitlab_adapter.publish_job()
+
+
+def test_pages_dotenv_follows_the_successful_push(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    gitlab_adapter.DOTENV_FILE.write_text("ALLURE_REPORT_URL=stale")
+    for step in ("ensure_publish_runtime_available", "prepare_pages_worktree", "build_report", "comment_mr"):
+        monkeypatch.setattr(gitlab_adapter, step, lambda: None)
+    data = {"report_url": "https://pages.test/dev/main/job_1/", "group_path": "dev/main",
+            "report_id": "1", "snapshot_dir": "/local/path", "other": "ignored"}
+    gitlab_adapter.OUTPUT_FILE.write_text(json.dumps(data))
+
+    def fail():
+        raise RuntimeError("push failed")
+
+    monkeypatch.setattr(gitlab_adapter, "publish_pages_worktree", fail)
+    with pytest.raises(RuntimeError, match="push failed"):
+        gitlab_adapter.publish_job()
+    assert not gitlab_adapter.DOTENV_FILE.exists()
+
+    monkeypatch.setattr(gitlab_adapter, "publish_pages_worktree", lambda: None)
+    gitlab_adapter.publish_job()
+    assert gitlab_adapter.DOTENV_FILE.read_text().splitlines() == [
+        "ALLURE_REPORT_URL=https://pages.test/dev/main/job_1/",
+        "ALLURE_REPORT_ID=1", "ALLURE_REPORT_GROUP=dev/main",
+    ]
+    assert json.loads(gitlab_adapter.OUTPUT_FILE.read_text()) == data
+
+
+@pytest.mark.parametrize("url", ["https://user:pass@example.org/", "https://example.org/?token=demo",
+                                 "https://example.org/\nUNRELATED=value"])
+def test_invalid_dotenv_url_writes_nothing(tmp_path, monkeypatch, url):
+    monkeypatch.chdir(tmp_path)
+    gitlab_adapter.OUTPUT_FILE.write_text(json.dumps(
+        {"report_url": url, "report_id": "1", "group_path": "a/b"}))
+    with pytest.raises((ValueError, RuntimeError)):
+        gitlab_adapter.write_dotenv()
+    assert not gitlab_adapter.DOTENV_FILE.exists()
+
+
+def test_upstream_pipeline_time_precedes_downstream(monkeypatch):
+    monkeypatch.setenv("CI_PIPELINE_CREATED_AT", "2026-01-02T00:00:00Z")
+    monkeypatch.setenv("ALLURE_UPSTREAM_CREATED_AT", "2026-01-01T00:00:00Z")
+    assert gitlab_adapter.modified_at() == "2026-01-01T00:00:00Z"
+    monkeypatch.setenv("ALLURE_UPSTREAM_CREATED_AT", "")
+    assert gitlab_adapter.modified_at() == "2026-01-02T00:00:00Z"
+
+
+@pytest.mark.parametrize("data", ["[]", "false", "{", "null"])
+def test_invalid_publication_output_never_yields_links_or_dotenv(tmp_path, monkeypatch, data):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ALLURE_HISTORY_OUTPUT_FILE", "custom.json")
+    Path("custom.json").write_text(data)
+    assert gitlab_adapter.output_value("report_url") == ""
+    with pytest.raises(RuntimeError, match="report_url"):
+        gitlab_adapter.write_dotenv()
+    assert not gitlab_adapter.DOTENV_FILE.exists()
+
+
+def test_mr_notes_are_independent_for_the_same_bot_in_two_namespaces(monkeypatch):
+    earlier = {"id": 11, "author": {"id": 42}, "body":
+               "[Allure report 1 issues](https://reports.test/dev/app/main/2026-02-01_11-00-01-aa/#categories)"}
+    other = {"id": 22, "author": {"id": 42}, "body":
+             "[Allure report](https://reports.test/dev/app/main/api/job_22/)"}
+    assert run_comment_with_paged_notes(monkeypatch, (200, [other, earlier])) == [("PUT", "11")]
+    assert run_comment_with_paged_notes(monkeypatch, (200, [other])) == [("POST", "notes")]

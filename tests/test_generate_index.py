@@ -113,6 +113,7 @@ def test_non_root_indexes_do_not_show_project_intro(tmp_path):
     report_dir = branch_dir / "job_101"
     history_dir = branch_dir / "history"
     report_dir.mkdir(parents=True)
+    (report_dir / "index.html").touch()
     history_dir.mkdir()
 
     env_html = index_folder(env_dir).read_text(encoding="utf-8")
@@ -234,6 +235,7 @@ def test_index_handles_branch_report_folder(tmp_path):
     branch_dir = tmp_path / "public" / "feature-login"
     (branch_dir / "history").mkdir(parents=True)
     (branch_dir / "job_101").mkdir()
+    ((branch_dir / "job_101") / "index.html").touch()
 
     index_path = index_folder(branch_dir)
 
@@ -247,7 +249,9 @@ def test_index_marks_latest_report_and_moves_badge_on_regeneration(tmp_path):
     job_101 = branch_dir / "job_101"
     job_102 = branch_dir / "job_102"
     job_101.mkdir(parents=True)
+    (job_101 / "index.html").touch()
     job_102.mkdir()
+    (job_102 / "index.html").touch()
     (job_101 / ".modified_at").write_text("2026-06-05T22:15:00Z\n", encoding="utf-8")
     (job_102 / ".modified_at").write_text("2026-06-06T08:00:00Z\n", encoding="utf-8")
 
@@ -262,6 +266,7 @@ def test_index_marks_latest_report_and_moves_badge_on_regeneration(tmp_path):
 
     job_103 = branch_dir / "job_103"
     job_103.mkdir()
+    (job_103 / "index.html").touch()
     (job_103 / ".modified_at").write_text("2026-06-07T09:30:00Z\n", encoding="utf-8")
     index_folder(branch_dir)
 
@@ -281,6 +286,7 @@ def test_report_index_shows_allure_summary_columns(tmp_path):
     branch_dir = tmp_path / "public" / "dev" / "feature-login"
     report_dir = branch_dir / "job_101"
     report_dir.mkdir(parents=True)
+    (report_dir / "index.html").touch()
     write_summary(
         report_dir,
         {
@@ -319,7 +325,9 @@ def test_report_index_falls_back_when_allure_summary_is_missing_or_invalid(tmp_p
     missing_summary = branch_dir / "job_101"
     invalid_summary = branch_dir / "job_102"
     missing_summary.mkdir(parents=True)
+    (missing_summary / "index.html").touch()
     (invalid_summary / "widgets").mkdir(parents=True)
+    (invalid_summary / "index.html").touch()
     (invalid_summary / "widgets" / "summary.json").write_text(
         "not json",
         encoding="utf-8",
@@ -336,6 +344,7 @@ def test_report_index_omits_zero_count_badges(tmp_path):
     branch_dir = tmp_path / "public" / "dev" / "feature-login"
     report_dir = branch_dir / "job_101"
     report_dir.mkdir(parents=True)
+    (report_dir / "index.html").touch()
     write_summary(
         report_dir,
         {
@@ -364,6 +373,7 @@ def test_navigation_indexes_exclude_report_summary_columns(tmp_path):
     branch_dir = env_dir / "feature-login"
     report_dir = branch_dir / "job_101"
     report_dir.mkdir(parents=True)
+    (report_dir / "index.html").touch()
     write_summary(
         report_dir,
         {"failed": 0, "broken": 0, "skipped": 0, "passed": 1, "unknown": 0, "total": 1},
@@ -390,6 +400,7 @@ def test_env_index_splits_latest_report_and_history_links(tmp_path):
     branch_dir = env_dir / "feature-login"
     report_dir = branch_dir / "job_101"
     report_dir.mkdir(parents=True)
+    (report_dir / "index.html").touch()
 
     index_folder(branch_dir)
     index_path = index_folder(env_dir)
@@ -494,7 +505,9 @@ def test_index_disables_show_more_with_zero_batch_sizes(tmp_path, monkeypatch):
 def test_latest_alias_generated_for_branch_folder(tmp_path):
     branch_dir = tmp_path / "public" / "dev" / "feature-login"
     (branch_dir / "job_101").mkdir(parents=True)
+    ((branch_dir / "job_101") / "index.html").touch()
     (branch_dir / "job_102").mkdir()
+    ((branch_dir / "job_102") / "index.html").touch()
     (branch_dir / "job_101" / ".modified_at").write_text(
         "2026-06-05T22:15:00Z\n", encoding="utf-8"
     )
@@ -511,6 +524,7 @@ def test_latest_alias_generated_for_branch_folder(tmp_path):
 def test_latest_alias_redirect_target(tmp_path):
     branch_dir = tmp_path / "public" / "dev" / "feature-login"
     (branch_dir / "job_101").mkdir(parents=True)
+    ((branch_dir / "job_101") / "index.html").touch()
     (branch_dir / "job_101" / ".modified_at").write_text(
         "2026-06-05T22:15:00Z\n", encoding="utf-8"
     )
@@ -525,10 +539,12 @@ def test_latest_alias_redirect_target(tmp_path):
 def test_latest_alias_moves_after_newer_report(tmp_path):
     branch_dir = tmp_path / "public" / "dev" / "feature-login"
     (branch_dir / "job_101").mkdir(parents=True)
+    ((branch_dir / "job_101") / "index.html").touch()
     (branch_dir / "job_101" / ".modified_at").write_text(
         "2026-06-05T22:15:00Z\n", encoding="utf-8"
     )
     (branch_dir / "job_102").mkdir()
+    ((branch_dir / "job_102") / "index.html").touch()
     (branch_dir / "job_102" / ".modified_at").write_text(
         "2026-06-06T08:00:00Z\n", encoding="utf-8"
     )
@@ -539,6 +555,7 @@ def test_latest_alias_moves_after_newer_report(tmp_path):
     assert 'url=../job_102/' in html
 
     (branch_dir / "job_103").mkdir()
+    ((branch_dir / "job_103") / "index.html").touch()
     (branch_dir / "job_103" / ".modified_at").write_text(
         "2026-06-07T09:30:00Z\n", encoding="utf-8"
     )
@@ -552,6 +569,7 @@ def test_latest_alias_moves_after_newer_report(tmp_path):
 def test_latest_alias_excluded_from_index_listings(tmp_path):
     branch_dir = tmp_path / "public" / "dev" / "feature-login"
     (branch_dir / "job_101").mkdir(parents=True)
+    ((branch_dir / "job_101") / "index.html").touch()
     (branch_dir / "job_101" / ".modified_at").write_text(
         "2026-06-05T22:15:00Z\n", encoding="utf-8"
     )
@@ -648,3 +666,108 @@ def test_generator_footer_can_be_disabled(monkeypatch):
     monkeypatch.setenv(SHOW_FOOTER_ENV, "false")
 
     assert generator_footer_html() == ""
+
+
+def test_project_alias_is_stable_and_uses_configured_namespace(tmp_path, monkeypatch):
+    import json
+    from generate_index import NAVIGATION_TAG
+    root = tmp_path / "public"
+    for project in (root / "dev", root / "test" / "app"):
+        for branch in ("master", "main"):
+            report = project / branch / "job_43"
+            report.mkdir(parents=True)
+            (report / "index.html").touch()
+        monkeypatch.setenv("ALLURE_DEFAULT_NS", "main")
+        index_tree(root)
+        assert "../main/latest/" in (project / "latest/index.html").read_text()
+        html = (project / "index.html").read_text()
+        assert html.index("main/latest/") < html.index("master/latest/")
+        assert "job_43" not in html and ">Modified<" not in html
+        record = json.loads(html.split(NAVIGATION_TAG)[1].split("</script>")[0])
+        assert record["default_namespace"] == "main" and record["latest"] is None
+        parent = (project.parent / "index.html").read_text()
+        assert f'href="{project.name}/latest/"' in parent
+        assert f'href="{project.name}/"' in parent
+        monkeypatch.setenv("ALLURE_DEFAULT_NS", "master")
+        index_folder(project)
+        assert "../main/latest/" in (project / "latest/index.html").read_text()
+
+
+def test_missing_primary_does_not_replace_a_custom_project_page(tmp_path):
+    import generate_index as gui
+    latest = tmp_path / "latest/index.html"
+    latest.parent.mkdir()
+    latest.write_text("<!doctype html><p>Custom project landing page</p>")
+    gui.index_folder(tmp_path)
+    assert latest.read_text() == "<!doctype html><p>Custom project landing page</p>"
+
+
+def test_namespace_renders_table_and_latest_from_one_sort(tmp_path, monkeypatch):
+    import generate_index as gui
+    from unittest.mock import Mock
+
+    for job in ("job_1", "job_2"):
+        (tmp_path / job).mkdir()
+        (tmp_path / job / "index.html").touch()
+    scan = Mock(wraps=gui.iter_entries)
+    monkeypatch.setattr(gui, "iter_entries", scan)
+    html = gui.index_folder(tmp_path).read_text()
+    scan.assert_called_once_with(tmp_path)
+    assert html.index("job_2/") < html.index("job_1/")
+    assert "../job_2/" in (tmp_path / "latest/index.html").read_text()
+
+
+def test_parent_links_stay_identical_across_report_replacements(tmp_path):
+    branch = tmp_path / "master"
+    job = branch / "job_1"
+    job.mkdir(parents=True)
+    (job / "index.html").touch()
+    index_tree(tmp_path)
+    parent = (tmp_path / "index.html").read_bytes()
+    job.rename(branch / "job_2")
+    index_tree(tmp_path)
+    assert (tmp_path / "index.html").read_bytes() == parent
+    assert b"master/latest/" in parent and b"job_1" not in parent
+    assert b"job_2/" in (branch / "latest/index.html").read_bytes()
+
+
+def test_summary_date_is_shared_by_the_sort_table_and_navigation(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import generate_index as gui
+
+    job = tmp_path / "job_123"
+    job.mkdir()
+    (job / "index.html").touch()
+    (job / ".modified_at").write_text("2025-01-02T03:04:00Z")
+    reads = Mock(wraps=gui.read_modified_at)
+    monkeypatch.setattr(gui, "read_modified_at", reads)
+    html = gui.index_folder(tmp_path).read_text()
+    assert [call.args[0] for call in reads.call_args_list].count(job) == 1
+    assert "02-Jan-2025 03:04" in html
+    record = gui.saved_navigation(tmp_path)
+    assert record["reports"]["job_123"]["modified_at"] == "2025-01-02T03:04:00Z"
+    assert record["latest"] == {"path": "job_123"}
+    assert "modified_at" not in record
+
+
+def test_navigation_dates_belong_only_to_report_rows(tmp_path):
+    import generate_index as gui
+
+    group = tmp_path / "master"
+    group.mkdir()
+    (group / ".modified_at").write_text("2099-01-01T00:00:00Z")
+    dates = {"job_1": "2026-03-01T00:00:00Z", "job_2": "2025-01-01T00:00:00Z"}
+    for name, date in dates.items():
+        report = group / name
+        report.mkdir()
+        (report / "index.html").touch()
+        (report / ".modified_at").write_text(date)
+
+    index_tree(tmp_path)
+
+    record = gui.saved_navigation(group)
+    assert {k: row["modified_at"] for k, row in record["reports"].items()} == dates
+    assert record["latest"] == {"path": "job_1"}
+    assert "modified_at" not in record
+    assert "modified_at" not in gui.saved_navigation(tmp_path)
+    assert "../job_1/" in (group / "latest/index.html").read_text()

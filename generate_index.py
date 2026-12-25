@@ -4,16 +4,20 @@ import json
 import math
 import os
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from html import escape
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
+
+from report_paths import DATED_REPORT, report_group_path
 
 
 INDEX_FILENAME = "index.html"
 JOB_PREFIX = "job_"
 MODIFIED_AT_FILENAME = ".modified_at"
 SUMMARY_FILENAME = "widgets/summary.json"
+MAX_NAVIGATION_BYTES = 32_000_000
 NAVIGATION_TAG = '<script id="allure-navigation" type="application/json">'
 NAVIGATION_METADATA_FILENAME = ".allure-history-navigation.json"
 HISTORY_DIRNAME = "history"
@@ -28,7 +32,6 @@ PUBLISHER_TITLE = os.environ.get(
     "Allure History Publisher",
 )
 PAGES_NAME = os.environ.get("ALLURE_HISTORY_PAGES_NAME", "static Pages")
-PINNED_ENTRY_NAMES = {"master"}
 DESKTOP_LIST_BATCH_SIZE_ENV = "ALLURE_HISTORY_INDEX_DESKTOP_BATCH_SIZE"
 MOBILE_LIST_BATCH_SIZE_ENV = "ALLURE_HISTORY_INDEX_MOBILE_BATCH_SIZE"
 DESKTOP_LIST_BATCH_SIZE = 25
@@ -268,10 +271,6 @@ STYLE = """
         .entry-link {
             min-width: 0;
             overflow-wrap: anywhere;
-        }
-
-        .entry-name-text {
-            color: var(--text);
         }
 
         .latest-badge {
@@ -755,14 +754,86 @@ def job_id(entry: Path) -> int | None:
 
 def report_datetime(entry: Path) -> datetime | None:
     try:
-        return datetime.strptime(entry.name, "%Y-%m-%d_%H-%M-%S")
+        match = DATED_REPORT.fullmatch(entry.name)
+        return datetime.strptime(match[1], "%Y-%m-%d_%H-%M-%S") if match else None
     except ValueError:
         return None
 
 
+def report_id_from_marker(marker: str) -> str:
+    lines = marker.splitlines()
+    return lines[1][10:] if len(lines) > 1 and lines[1].startswith("report_id=") else ""
+
+
+def dated_report_id(report: Path) -> str:
+    marker = report / MODIFIED_AT_FILENAME
+    if not DATED_REPORT.fullmatch(report.name) or marker.is_symlink():
+        return ""
+    if marker.is_file():
+        value = report_id_from_marker(marker.read_text(encoding="utf-8"))
+        if value:
+            return value
+    value = indexed_row(report).get("report_id")
+    return value if isinstance(value, str) else ""
+
+
+def read_inline(stream) -> bytes | None:
+    # The marker precedes all variable content. Stop before buffering a large table.
+    _, marker, start = stream.read(512).partition(NAVIGATION_TAG.encode())
+    if not marker:
+        return None
+    data = bytearray(start)
+    closing = b"</script>"
+    end = data.find(closing)
+    while end < 0:
+        if len(data) > MAX_NAVIGATION_BYTES + len(closing):
+            raise ValueError("Oversized embedded navigation metadata")
+        chunk = stream.read(8192)
+        if not chunk:
+            raise ValueError("Incomplete embedded navigation metadata")
+        offset = len(data) - len(closing) + 1
+        data.extend(chunk)
+        end = data.find(closing, max(0, offset))
+    return bytes(data[:end])
+
+
+@lru_cache(maxsize=1)
+def indexed_navigation(page: Path, mtime_ns: int) -> dict:
+    # Old Pages archives can have dates in the index but no per-report marker.
+    with page.open("rb") as stream:
+        raw = read_inline(stream)
+    record = json.loads(raw) if raw else None
+    if isinstance(record, dict) and record.get("version") == 1 and isinstance(record.get("reports"), dict):
+        return record
+    return {}
+
+
+def saved_navigation(folder: Path) -> dict:
+    page = folder / INDEX_FILENAME
+    if not page.is_symlink():
+        try:
+            return indexed_navigation(page, page.stat().st_mtime_ns)
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def indexed_row(entry: Path) -> dict:
+    if report_name(entry):
+        row = saved_navigation(entry.parent).get("reports", {}).get(entry.name)
+        if isinstance(row, dict):
+            return row
+    return {}
+
+
 def read_modified_at(entry: Path) -> str:
     modified_at_path = entry / MODIFIED_AT_FILENAME
+    if modified_at_path.is_symlink():
+        return ""
     if not modified_at_path.is_file():
+        date = indexed_row(entry).get("modified_at")
+        if isinstance(date, str) and parse_modified_at(date):
+            return date
         stamp = report_datetime(entry)
         if stamp is not None:
             return stamp.isoformat()
@@ -770,7 +841,7 @@ def read_modified_at(entry: Path) -> str:
             summary = json.loads((entry / SUMMARY_FILENAME).read_text(encoding="utf-8"))
             start = numeric_value(summary["time"]["start"])
             if start is not None:
-                return datetime.fromtimestamp(start / 1000).isoformat()
+                return datetime.fromtimestamp(start / 1000, UTC).isoformat()
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             pass
         return ""
@@ -796,8 +867,7 @@ def format_datetime(value: datetime) -> str:
     return value.strftime("%d-%b-%Y %H:%M")
 
 
-def format_entry_modified_at(entry: Path) -> str:
-    modified_at = read_modified_at(entry)
+def format_entry_modified_at(entry: Path, modified_at: str) -> str:
     if not modified_at and entry.is_dir():
         report = latest_report_for(entry)
         if report is not None:
@@ -905,7 +975,7 @@ def summary_status(statistic: dict[str, object], total: int) -> str:
     return "mixed"
 
 
-def read_report_summary(report: Path) -> ReportSummary | None:
+def read_summary_data(report: Path) -> tuple[dict, dict] | None:
     summary_path = report / SUMMARY_FILENAME
 
     if not summary_path.is_file():
@@ -921,10 +991,17 @@ def read_report_summary(report: Path) -> ReportSummary | None:
 
     raw_statistic = raw_summary.get("statistic")
     statistic = raw_statistic if isinstance(raw_statistic, dict) else {}
-    total, count_parts = summary_counts(statistic)
-
     raw_time = raw_summary.get("time")
     time = raw_time if isinstance(raw_time, dict) else {}
+    return statistic, time
+
+
+def read_report_summary(report: Path) -> ReportSummary | None:
+    data = read_summary_data(report)
+    if data is None:
+        return None
+    statistic, time = data
+    total, count_parts = summary_counts(statistic)
 
     return ReportSummary(
         status=summary_status(statistic, total),
@@ -934,18 +1011,19 @@ def read_report_summary(report: Path) -> ReportSummary | None:
     )
 
 
-def entry_sort_key(entry: Path) -> tuple[object, ...]:
+def entry_sort_key(entry: Path, modified_at: str | None = None) -> tuple[object, ...]:
     entry_job_id = job_id(entry)
-    modified_at = read_modified_at(entry)
-    parsed_modified_at = parse_modified_at(modified_at)
-    pinned_rank = 0 if entry.name in PINNED_ENTRY_NAMES else 1
+    parsed_modified_at = parse_modified_at(read_modified_at(entry) if modified_at is None else modified_at)
+    pinned_rank = 0 if entry.name == "master" else 1
 
     if parsed_modified_at is not None:
         return (
             pinned_rank,
             0,
-            -parsed_modified_at.timestamp(),
+            -(parsed_modified_at if parsed_modified_at.tzinfo else parsed_modified_at.replace(tzinfo=UTC)).timestamp(),
             -(entry_job_id or 0),
+            -stamp.replace(tzinfo=UTC).timestamp() if (stamp := report_datetime(entry)) else 0,
+            len(entry.name),
             entry.name,
         )
 
@@ -955,22 +1033,39 @@ def entry_sort_key(entry: Path) -> tuple[object, ...]:
     return (pinned_rank, 2, not entry.is_dir(), entry.name.casefold(), entry.name)
 
 
+def report_name(entry: Path) -> bool:
+    return entry.name.startswith(JOB_PREFIX) or report_datetime(entry) is not None
+
+
+def has_nested_index(folder: Path) -> bool:
+    return any(child.is_dir() and (report_name(child) or (child / INDEX_FILENAME).is_file())
+               for child in folder.iterdir() if not child.is_symlink())
+
+
+def incomplete_report(entry: Path) -> bool:
+    return (entry.is_dir() and (report_name(entry) or (entry / SUMMARY_FILENAME).is_file())
+            and not (entry / INDEX_FILENAME).is_file() and not has_nested_index(entry))
+
+
 def iter_entries(folder: Path) -> list[Path]:
-    return sorted(
-        (entry for entry in folder.iterdir() if entry.name not in HIDDEN_INDEX_ENTRIES and not entry.is_symlink()),
-        key=entry_sort_key,
-    )
+    return [entry for entry in folder.iterdir() if entry.name not in HIDDEN_INDEX_ENTRIES
+            and not entry.is_symlink() and not incomplete_report(entry)]
 
 
 def is_report_folder(folder: Path) -> bool:
-    return folder.is_dir() and (
-        job_id(folder) is not None
-        or report_datetime(folder) is not None
-        or (folder / SUMMARY_FILENAME).is_file()
-        or ((folder / INDEX_FILENAME).is_file()
-            and ((folder / "widgets").is_dir() or (folder / "data").is_dir()))
-    )
+    page = folder / INDEX_FILENAME
+    if not page.is_file() or page.is_symlink():
+        return False
+    # A legacy namespace may itself have a timestamp as its name.
+    if (folder / "widgets").is_dir() or (folder / "data").is_dir():
+        return True
+    if not report_name(folder) or has_nested_index(folder):
+        return False
+    with page.open("rb") as stream:
+        return NAVIGATION_TAG.encode() not in stream.read(512)
 
+
+EMPTY_LATEST = b'<!doctype html><meta charset="utf-8"><title>Allure History</title><p>No reports yet.</p>'
 
 REDIRECT_HTML_TEMPLATE = """<!doctype html>
 <html lang="en">
@@ -987,20 +1082,56 @@ REDIRECT_HTML_TEMPLATE = """<!doctype html>
 """
 
 
+def managed_alias(body):
+    if body == EMPTY_LATEST:
+        return True
+    href = body.partition(b'<link rel="canonical" href="')[2].partition(b'"')[0]
+    return bool(href) and body == REDIRECT_HTML_TEMPLATE.format(href=href.decode()).encode()
+
+
+def default_namespace(value: str = "") -> str:
+    name = value or os.environ.get("ALLURE_DEFAULT_NS") or "master"
+    if not isinstance(name, str) or "/" in name or name.strip() != name:
+        raise ValueError("Invalid default namespace")
+    return report_group_path(name, "", "").name
+
+
+def has_reports(folder: Path) -> bool:
+    return is_indexable_folder(folder) and any(
+        is_report_folder(p) for p in folder.iterdir()
+        if p.name not in HIDDEN_INDEX_ENTRIES and not p.is_symlink())
+
+
+def child_links(entries, destination):
+    links = {}
+    for entry in entries:
+        if has_reports(entry):
+            links[entry.name] = "namespace"
+        elif (destination / entry.name / LATEST_DIRNAME / INDEX_FILENAME).is_file():
+            links[entry.name] = "project"
+    return links
+
+
 def generate_latest_alias(
-    folder: Path, *, output_folder: Path | None = None,
-    root: Path | None = None, report_base_url: str = "",
+    folder: Path, latest_report: Path | None, *, output_folder: Path | None = None,
+    root: Path | None = None, report_base_url: str = "", default_ns: str = "", links=None,
 ) -> Path | None:
-    latest_report = latest_report_for(folder)
-    if latest_report is None or latest_report.parent != folder:
-        return None
+    if latest_report:
+        relative_path = "../" + link_for(latest_report)
+        if report_base_url:
+            relative_path = report_href(latest_report, root, report_base_url)
+    else:
+        primary = folder / default_namespace(default_ns or saved_navigation(folder).get("default_namespace", ""))
+        if not (has_reports(primary) if links is None else links.get(primary.name) == "namespace"):
+            alias = (output_folder or folder) / LATEST_DIRNAME / INDEX_FILENAME
+            if alias.is_file() and not alias.is_symlink() and managed_alias(alias.read_bytes()):
+                alias.write_bytes(EMPTY_LATEST)
+                return alias
+            return None
+        relative_path = "../" + link_for(primary) + "latest/"
 
     latest_dir = (output_folder or folder) / LATEST_DIRNAME
     latest_dir.mkdir(exist_ok=True)
-    relative_path = "../" + quote(latest_report.name, safe="") + "/"
-    if report_base_url:
-        relative_path = report_href(latest_report, root, report_base_url)
-
     index_path = latest_dir / INDEX_FILENAME
     index_path.write_text(
         REDIRECT_HTML_TEMPLATE.format(href=escape(relative_path, quote=True)),
@@ -1035,7 +1166,22 @@ def latest_report_for(folder: Path) -> Path | None:
 
 def is_indexable_folder(folder: Path) -> bool:
     return (folder.is_dir() and not folder.is_symlink()
-            and folder.name not in HIDDEN_INDEX_ENTRIES and not is_report_folder(folder))
+            and folder.name not in HIDDEN_INDEX_ENTRIES and not incomplete_report(folder)
+            and not is_report_folder(folder))
+
+
+def validate_namespace(root: Path, group: Path) -> None:
+    """Only direct snapshots may live in the publishing namespace."""
+    for part in (group, *group.parents):
+        folder = root / part
+        if not folder.is_dir():
+            continue
+        for child in folder.iterdir():
+            if child.name in HIDDEN_INDEX_ENTRIES or not child.is_dir():
+                continue
+            snapshot = is_report_folder(child) or incomplete_report(child)
+            if snapshot != (part == group):
+                raise ValueError(f"Overlapping report namespaces at {folder}: {child.name}")
 
 
 def iter_index_folders(root: Path) -> list[Path]:
@@ -1074,28 +1220,6 @@ def label_for(entry: Path) -> str:
 
 def link_for_path(path: Path) -> str:
     return "/".join(quote(part, safe="") for part in path.parts) + "/"
-
-
-def latest_report_link(folder: Path, report: Path) -> str:
-    return link_for_path(report.relative_to(folder))
-
-
-def latest_report_label(report: Path) -> str:
-    suffix_parts = public_suffix_parts(report)
-
-    if suffix_parts is not None:
-        return "/".join([*suffix_parts, ""])
-
-    return report.as_posix() + "/"
-
-
-def latest_report_context_label(entry: Path, report: Path) -> str:
-    try:
-        suffix = report.relative_to(entry)
-    except ValueError:
-        return latest_report_label(report)
-
-    return suffix.as_posix() + "/"
 
 
 def display_path(folder: Path, root: Path | None = None) -> str:
@@ -1199,30 +1323,8 @@ def folder_icon_html() -> str:
     )
 
 
-def latest_alias_href(folder: Path, latest_report: Path | None) -> str | None:
-    if latest_report is None:
-        return None
-
-    alias_path = latest_report.parent / LATEST_DIRNAME
-    return escape(link_for_path(alias_path.relative_to(folder)), quote=True)
-
-
-def latest_report_link_label(entry: Path, latest_report: Path | None) -> str:
-    if latest_report is None:
-        return entry.name
-
-    return latest_report.parent.name
-
-
-def branch_entry_cells(folder: Path, entry: Path, *, direct_only: bool = False) -> list[str]:
-    latest_report = (
-        latest_report_for(entry)
-        if entry.is_dir() and not is_report_folder(entry)
-        else None
-    )
-    if direct_only and latest_report is not None and latest_report.parent != entry:
-        latest_report = None
-    latest_href = latest_alias_href(folder, latest_report)
+def branch_entry_cells(entry: Path, role: str) -> list[str]:
+    latest_href = (escape(link_for(entry)) + "latest/") if role == "namespace" else None
 
     if latest_href:
         latest_content = (
@@ -1231,14 +1333,8 @@ def branch_entry_cells(folder: Path, entry: Path, *, direct_only: bool = False) 
             "</div>"
         ).format(
             href=latest_href,
-            label=escape(latest_report_link_label(entry, latest_report)),
+            label=escape(entry.name),
         )
-    elif entry.is_dir() and not direct_only:
-        latest_content = (
-            '<div class="entry-title">'
-            '<span class="entry-link entry-name-text">{label}</span>'
-            "</div>"
-        ).format(label=escape(label_for(entry)))
     else:
         latest_content = (
             '<div class="entry-title">'
@@ -1269,14 +1365,6 @@ def branch_entry_cells(folder: Path, entry: Path, *, direct_only: bool = False) 
             f"{history_content}</td>"
         ),
     ]
-
-
-def is_branch_index(folder: Path) -> bool:
-    return any(
-        is_report_folder(report)
-        for group in iter_entries(folder) if group.is_dir() and not group.is_symlink()
-        for report in iter_entries(group)
-    )
 
 
 def summary_compact_html(summary: ReportSummary) -> str:
@@ -1354,31 +1442,39 @@ def report_summary_cells(
 
 
 def entry_row(
-    folder: Path,
     entry: Path,
     latest_report: Path | None,
     summaries: dict[Path, ReportSummary | None],
     show_branch_navigation: bool,
     root: Path | None = None,
     report_base_url: str = "",
-    *,
-    static_parent: bool = False,
+    role: str = "",
+    modified_at: str = "",
 ) -> list[str]:
     title = entry_title_html(entry, latest_report == entry, root, report_base_url)
     summary_cells = report_summary_cells(entry, summaries.get(entry), root, report_base_url) if summaries else []
     primary_cells = (
-        branch_entry_cells(folder, entry, direct_only=static_parent)
+        branch_entry_cells(entry, role)
         if show_branch_navigation
         else [f'                <td class="name-cell">{title}</td>']
     )
 
-    cells = primary_cells + summary_cells
-    if not static_parent:
-        cells.append(
+    if not summaries:
+        if role == "project":
+            href = escape(link_for(entry) + "latest/", quote=True)
+            primary_cells[0] = primary_cells[0].replace(
+                "</td>", f' <a class="latest-report-link" href="{href}">latest</a></td>')
+        return ['            <tr data-list-row>', *primary_cells, "            </tr>"]
+    return [
+        '            <tr data-list-row>',
+        *primary_cells,
+        *summary_cells,
+        (
             '                <td class="modified-cell" data-label="Modified">'
-            f"{escape(format_entry_modified_at(entry))}</td>"
-        )
-    return ['            <tr data-list-row>', *cells, "            </tr>"]
+            f"{escape(format_entry_modified_at(entry, modified_at))}</td>"
+        ),
+        "            </tr>",
+    ]
 
 
 def empty_row(column_count: int) -> list[str]:
@@ -1436,21 +1532,33 @@ def generator_footer_html() -> str:
     ).format(text=" ".join(parts))
 
 
-def navigation_json(folder: Path, latest: Path | None, summaries: dict[Path, ReportSummary | None]) -> str:
+def navigation_json(folder: Path, latest: Path | None, summaries: dict[Path, ReportSummary | None],
+                    dates: dict[Path, str], default_ns: str = "", links=None) -> str:
     reports = {}
     for entry, summary in summaries.items():
         if (entry / INDEX_FILENAME).is_file():
             reports[entry.name] = {
-                "modified_at": read_modified_at(entry),
+                "modified_at": dates[entry],
                 "statistic": {"total": summary.total, **{c.status: c.count for c in summary.counts}} if summary else None,
                 "duration": summary.duration_ms if summary else None,
             }
-    record = {"version": 1, "modified_at": read_modified_at(folder), "latest": None, "reports": reports}
+            if DATED_REPORT.fullmatch(entry.name):
+                # Empty means a legacy snapshot whose marker has already been checked.
+                reports[entry.name]["report_id"] = dated_report_id(entry)
+    record = {"version": 1, "latest": None, "reports": reports}
+    if default_ns:
+        record["default_namespace"] = default_ns
+    if links:
+        record["links"] = links
     if latest is not None:
-        modified = read_modified_at(latest)
-        record["latest"] = {"path": latest.relative_to(folder).as_posix(), "modified_at": modified}
-        record["modified_at"] = record["modified_at"] or modified
-    return encode_navigation(record)
+        record["latest"] = {"path": latest.relative_to(folder).as_posix()}
+    while True:
+        encoded = encode_navigation(record)
+        if len(encoded.encode()) <= MAX_NAVIGATION_BYTES or not record["reports"]:
+            return encoded
+        rows = record["reports"]
+        record["reports_truncated"] = True
+        record["reports"] = dict(list(rows.items())[:len(rows) // 2])
 
 
 def encode_navigation(record: dict) -> str:
@@ -1459,20 +1567,18 @@ def encode_navigation(record: dict) -> str:
 
 
 def build_index_html(
-    folder: Path, entries: list[Path], *, root: Path | None = None, report_base_url: str = "",
-    static_parents: bool = False,
+    folder: Path, entries: list[Path], summaries: dict[Path, ReportSummary | None],
+    *, root: Path | None = None, report_base_url: str = "",
+    default_ns: str, links: dict[str, str], dates: dict[Path, str],
 ) -> str:
     title = display_path(folder, root)
     desktop_batch_size, mobile_batch_size = configured_list_batch_sizes()
-    summaries = {entry: read_report_summary(entry) for entry in entries if is_report_folder(entry)}
+    latest_report = next(iter(summaries), None)
     show_report_summary = bool(summaries)
-    static = static_parents and not show_report_summary
-    latest_report = None if static else latest_report_for(folder)
-    if static:
-        entries = sorted(entries, key=lambda e: (e.name not in PINNED_ENTRY_NAMES, not e.is_dir(),
-                                                 e.name.casefold(), e.name))
-    show_branch_navigation = not show_report_summary and is_branch_index(folder)
-    column_count = 4 if show_report_summary else 3 if show_branch_navigation else 2
+    show_branch_navigation = not show_report_summary and "namespace" in links.values()
+    if not show_report_summary:
+        entries.sort(key=lambda item: (not item.is_dir(), item.name != default_ns, item.name.casefold(), item.name))
+    column_count = 4 if show_report_summary else 2 if show_branch_navigation else 1
     table_mode_class = "has-summary" if show_report_summary else "directory-index"
     table_headers = (
         """
@@ -1487,9 +1593,7 @@ def build_index_html(
         else """
                     <th class="name-cell">Name</th>""".rstrip()
     )
-    if static:
-        column_count -= 1
-    else:
+    if show_report_summary:
         table_headers += '\n                    <th class="modified-cell">Modified</th>'
     rows: list[str] = []
 
@@ -1497,29 +1601,27 @@ def build_index_html(
         for entry in entries:
             rows.extend(
                 entry_row(
-                    folder,
                     entry,
                     latest_report,
                     summaries,
                     show_branch_navigation,
                     root,
                     report_base_url,
-                    static_parent=static,
+                    links.get(entry.name, ""),
+                    dates.get(entry, ""),
                 )
             )
     else:
         rows.extend(empty_row(column_count))
 
     body = "\n".join(rows)
-    navigation = (encode_navigation({"version": 1, "modified_at": "", "latest": None, "reports": {}})
-                  if static else navigation_json(folder, latest_report, summaries))
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    {NAVIGATION_TAG}{navigation}</script>
+    {NAVIGATION_TAG}{navigation_json(folder, latest_report, summaries, dates, default_ns if show_branch_navigation else "", links)}</script>
     <title>{escape(title)}</title>
     <script>
 {THEME_INIT_SCRIPT.rstrip()}
@@ -1561,7 +1663,8 @@ def build_index_html(
 
 def index_folder(
     folder: str | Path, *, root: Path | None = None,
-    output_dir: Path | None = None, report_base_url: str = "", static_parents: bool = False,
+    output_dir: Path | None = None, report_base_url: str = "", default_ns: str = "",
+    links: dict[str, str] | None = None,
 ) -> Path:
     path = Path(folder)
     path.mkdir(parents=True, exist_ok=True)
@@ -1571,11 +1674,19 @@ def index_folder(
     destination = output_dir / path.relative_to(root) if output_dir is not None else path
     destination.mkdir(parents=True, exist_ok=True)
     index_path = destination / INDEX_FILENAME
-    index_path.write_text(build_index_html(path, iter_entries(path), root=root,
-                                          report_base_url=report_base_url,
-                                          static_parents=static_parents), encoding="utf-8")
+    default_ns = default_namespace(default_ns or saved_navigation(path).get("default_namespace", ""))
+    entries = iter_entries(path)
+    dates = {entry: read_modified_at(entry) for entry in entries if is_report_folder(entry)}
+    if dates:
+        entries.sort(key=lambda entry: entry_sort_key(entry, dates.get(entry, "")))
+    summaries = {entry: read_report_summary(entry) for entry in entries if entry in dates}
+    if links is None:
+        links = {} if summaries else child_links(entries, destination)
+    index_path.write_text(build_index_html(path, entries, summaries, root=root, default_ns=default_ns,
+                                         links=links, dates=dates, report_base_url=report_base_url), encoding="utf-8")
 
-    generate_latest_alias(path, output_folder=destination, root=root,
+    generate_latest_alias(path, next(iter(summaries), None), output_folder=destination,
+                          root=root, default_ns=default_ns, links=links,
                           report_base_url=report_base_url)
 
     return index_path
@@ -1583,10 +1694,10 @@ def index_folder(
 
 def index_tree(
     root: str | Path, *, output_dir: Path | None = None, report_base_url: str = "",
-    static_parents: bool = False,
 ) -> list[Path]:
     path = Path(root)
     path.mkdir(parents=True, exist_ok=True)
 
-    return [index_folder(folder, root=path, output_dir=output_dir, report_base_url=report_base_url,
-                         static_parents=static_parents) for folder in iter_index_folders(path)]
+    rendered = [index_folder(folder, root=path, output_dir=output_dir, report_base_url=report_base_url)
+                for folder in reversed(iter_index_folders(path))]
+    return rendered[::-1]

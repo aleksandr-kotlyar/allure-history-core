@@ -84,6 +84,26 @@ def test_build_report_uses_github_environment_contract(tmp_path, monkeypatch):
     ]
 
 
+def test_pages_uses_upstream_run_and_dated_report_options(monkeypatch):
+    commands = []
+    monkeypatch.setattr(github_adapter, "validate_runtime_commands", lambda: None)
+    monkeypatch.setattr(github_adapter, "ensure_results_present", lambda: None)
+    monkeypatch.setattr(github_adapter, "run_command", commands.append)
+    monkeypatch.setenv("GITHUB_RUN_ID", "21")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "team/app")
+    monkeypatch.setenv("ALLURE_UPSTREAM_CREATED_AT", "2026-03-01T10:00:00Z")
+    monkeypatch.setenv("ALLURE_UPSTREAM_SHA", "ab12")
+    monkeypatch.setenv("ALLURE_REPORT_NAME_FORMAT", "datetime-hash")
+    monkeypatch.setenv("ALLURE_HISTORY_BUILD_URL", "https://ci.test/42")
+    monkeypatch.setenv("ALLURE_HISTORY_BUILD_NAME", "Upstream tests")
+    github_adapter.build_report()
+    command, = commands
+    for option, value in (("--modified-at", "2026-03-01T10:00:00Z"),
+                          ("--build-url", "https://ci.test/42"), ("--build-name", "Upstream tests"),
+                          ("--report-name-format", "datetime-hash"), ("--upstream-sha", "ab12")):
+        assert command[command.index(option) + 1] == value
+
+
 def test_default_pages_base_url_handles_project_and_user_pages(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
     assert github_adapter.default_pages_base_url() == "https://example.github.io/project"

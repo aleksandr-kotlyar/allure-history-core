@@ -45,7 +45,7 @@ COPY LICENSE /usr/share/licenses/allure-history-core/LICENSE
 WORKDIR /opt/allure-history-core
 COPY requirements-runtime.txt ./
 RUN pip install --no-cache-dir -r requirements-runtime.txt
-COPY allure_cli.py allure_history.py ci_adapter.py generate_index.py github_adapter.py gitlab_adapter.py s3_adapter.py s3_transfer.py s3_tree.py prune_reports.py pages_publish.py report_paths.py smoke_public_pages.py ./
+COPY allure_cli.py allure_history.py ci_adapter.py generate_index.py github_adapter.py gitlab_adapter.py s3_adapter.py s3_cleanup.py s3_transfer.py s3_tree.py prune_reports.py pages_publish.py report_paths.py smoke_public_pages.py ./
 COPY --chmod=755 bin/allure-history* /usr/local/bin/
 
 WORKDIR /work
