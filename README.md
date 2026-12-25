@@ -222,7 +222,7 @@ unrelated files are preserved.
 
 S3 publication starts with the target group. Once registered, the group can
 publish new snapshots and retries without reading or writing ancestor indexes
-or listing siblings. The shared prefix lock still applies. Only first-time
+or listing siblings. Different groups can publish in parallel. Only first-time
 registration walks the parent chain and builds links to the group and its
 stable `latest/` redirect. Run `refresh-gui` to repair missing parents or
 update older parent pages that still display report dates.
@@ -258,11 +258,28 @@ group and preserves existing groups.
 
 Publication requires a **dedicated non-root prefix**, exclusively owned by this
 tree. Do not choose a prefix containing unrelated storage, or use overlapping
-prefixes for independent publishers. All publishers must share the same prefix
-and conditional lock, including the navigation commands below. AWS credentials,
-endpoint and addressing-style configuration use the standard boto3 chain.
+prefixes for independent publishers. All jobs must use the same archive root.
+Use leaf groups so that one group's reports never share a directory with
+another group's navigation. AWS credentials, endpoint and addressing-style
+configuration use the standard boto3 chain.
 
-If the prefix is busy, the next job retries once per second for up to 300 seconds.
+**Upgrading from prefix-wide locking:** drain existing jobs and upgrade all
+publishers and navigation jobs for that prefix together. Older clients do
+not check group locks. Reserve `.allure-history-locks/` at the archive root.
+
+- `publish-job` locks `.allure-history-locks/groups/<full-group-path>`
+  before reading history and holds it through upload, pruning or recovery.
+- New groups generate and upload reports and history in parallel. Only
+  registration takes `.allure-history-locks/parents` to read the current
+  parent listings and publish navigation. It skips groups still uploading
+  their first report. A partial group briefly takes the same lock to check
+  for a previous repair before generation. A failed registration can be
+  retried with the same job ID in a clean workspace.
+- Navigation publish and rollback take `.allure-history-index.lock` and
+  wait for active groups to finish. A report job checks this lock after
+  acquiring its group lock and backs off if maintenance is running.
+
+A busy lock is retried once per second for up to 300 seconds by default.
 Set `ALLURE_HISTORY_S3_LOCK_TIMEOUT` to a whole number of seconds in the job
 environment to change the wait. Use `0` for a single attempt. A timeout fails
 the waiting job and leaves the current publisher's lock intact. Once the lock is
@@ -271,7 +288,7 @@ needs to match the current tree.
 
 When replacing an existing snapshot, the publisher downloads the files it will
 overwrite to temporary storage. If a snapshot upload fails, it restores those
-files and removes new ones while holding the prefix lock. A killed process or
+files and removes new ones while holding the group lock. A killed process or
 a second failure during recovery can still require a retry.
 
 S3 publication is atomic per object, not per report tree. A failed transfer can
@@ -371,9 +388,9 @@ the planned pages and removes verified legacy JSON files. Keep the progress
 file (`plan.*.jsonl`) alongside `plan.json` until the command finishes.
 Ordinary plans use version 2 (3 during an interrupted run). Plans that retire
 legacy JSON use version 4 (5 during an interrupted run) so older tools reject
-them before making changes. Use the same tool version for rollback. A shared
-prefix lock serialises publishers, including different CI jobs/projects using that scope.
-Changed sources require a new preview; conflicts are never overwritten blindly.
+them before making changes. Use the same tool version for rollback. Core
+checks for changed sources after active report jobs finish. If the source
+changed, create a new preview.
 New HTML uses `text/html; charset=utf-8` and `Cache-Control: no-cache`.
 
 Before rollback, stop automatic GUI publication and download the complete
@@ -390,8 +407,9 @@ can add reports during publication; refresh navigation again after such runs.
 Use bucket-policy access: per-object ACLs, tags, encryption overrides and object
 lock settings are not preserved by the rollback artifact. Object modification
 times/version IDs naturally change when HTML is restored. A killed process can
-leave `.allure-history-index.lock`: inspect the plan and confirm no publisher is
-running before manually removing that exact lock. No automatic expiry takeover
+leave a lock at the archive root or under `.allure-history-locks/`. Inspect
+the plan and confirm no publisher is running before manually removing
+that exact lock. No automatic expiry takeover
 is attempted. Never include the rollback artifact under the indexed S3 prefix.
 
 ## Development

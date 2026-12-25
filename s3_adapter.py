@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
@@ -24,10 +24,11 @@ from ci_adapter import env_or, output_file_path, report_group, report_name as jo
 import generate_index as gui
 from prune_reports import DEFAULT_REPORTS_TO_KEEP, validate_retention
 from s3_transfer import HTML_HEADERS, ReportTransfers
-from s3_tree import MAX_NAVIGATION_BYTES, SparseTree, inventory, relative_key
+from s3_tree import (GROUP_LOCKS, LOCK_DIR, LOCK_NAME, MAX_NAVIGATION_BYTES, SparseTree,
+                     inventory, object_exists, relative_key)
 
 
-LOCK_NAME = ".allure-history-index.lock"
+PARENT_LOCK = LOCK_DIR + "/parents"
 BACKUP_HEADERS = ("ContentType", "CacheControl", "ContentEncoding", "ContentDisposition",
                   "ContentLanguage", "Metadata", "WebsiteRedirectLocation")
 
@@ -189,7 +190,7 @@ def prepare(args, client) -> Path:
     if output.exists() and any(output.iterdir()):
         raise ValueError("--output-dir must be empty; use a new directory for each plan")
     output.mkdir(parents=True, exist_ok=True)
-    objects = inventory(client, bucket, prefix)
+    objects = inventory(client, bucket, prefix, root=True)
     validate_navigation_root(prefix, objects)
     reports = materialize(client, bucket, prefix, objects, output / "source")
     title = args.public_title
@@ -360,23 +361,15 @@ def rollback_targets(plan: dict, client, bucket: str, prefix: str, objects: dict
     return targets
 
 
-def acquire_lock(client, bucket: str, key: str) -> str:
+def lock_attempts(bucket: str, key: str):
     value = env_or("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "300")
     if not value.isdecimal():
         raise ValueError("ALLURE_HISTORY_S3_LOCK_TIMEOUT must be a non-negative integer in seconds")
     timeout = int(value)
     deadline = monotonic() + timeout
-    owner = uuid4().hex.encode()
     waiting = False
     while not waiting or monotonic() < deadline:
-        try:
-            response = client.put_object(Bucket=bucket, Key=key, Body=owner, IfNoneMatch="*")
-            return response["ETag"]
-        except ClientError as error:
-            code = error.response.get("Error", {}).get("Code")
-            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if status != 412 and code not in {"PreconditionFailed", "ConditionalRequestConflict"}:
-                raise
+        yield
         remaining = deadline - monotonic()
         if remaining <= 0:
             break
@@ -388,13 +381,38 @@ def acquire_lock(client, bucket: str, key: str) -> str:
 
 
 @contextmanager
-def publish_lock(client, bucket: str, prefix: str):
-    key = prefix + LOCK_NAME
-    etag = acquire_lock(client, bucket, key)
-    try:
-        yield
-    finally:
-        client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+def publish_lock(client, bucket: str, prefix: str, *, name=LOCK_NAME, gate=None):
+    key = prefix + name
+    owner = uuid4().hex.encode()
+    for _ in lock_attempts(bucket, key):
+        try:
+            response = client.put_object(Bucket=bucket, Key=key, Body=owner, IfNoneMatch="*")
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status != 412 and code not in {"PreconditionFailed", "ConditionalRequestConflict"}:
+                raise
+            continue
+        try:
+            # Announce the group before checking the maintenance lock. A
+            # concurrent refresh either sees this marker or holds the gate.
+            if gate is not None and object_exists(client, bucket, gate):
+                continue
+            yield
+            return
+        finally:
+            client.delete_object(Bucket=bucket, Key=key, IfMatch=response["ETag"])
+
+
+@contextmanager
+def navigation_lock(client, bucket, prefix):
+    with publish_lock(client, bucket, prefix):
+        groups = prefix + GROUP_LOCKS
+        for _ in lock_attempts(bucket, groups):
+            pages = client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=groups)
+            if not any(page.get("Contents") for page in pages):
+                yield
+                return
 
 
 def apply_plan(path: Path, client, *, rollback: bool = False) -> None:
@@ -404,8 +422,8 @@ def apply_plan(path: Path, client, *, rollback: bool = False) -> None:
         raise ValueError("Version 1 plans cannot verify unchanged indexes; create a new plan")
     if not rollback and plan["state"] != "prepared":
         raise ValueError("Plan was already attempted; roll it back or create a new plan")
-    with publish_lock(client, bucket, prefix):
-        objects = inventory(client, bucket, prefix)
+    with navigation_lock(client, bucket, prefix):
+        objects = inventory(client, bucket, prefix, root=True)
         if not rollback:
             if fingerprint(objects) != plan["source_fingerprint"]:
                 raise RuntimeError("Source tree changed; create a new plan")
@@ -520,6 +538,53 @@ def create_missing_pages(tree, missing):
         created[folder] = page["ETag"]
 
 
+@contextmanager
+def report_branding(title):
+    previous_intro = os.environ.get(gui.SHOW_INTRO_ENV)
+    previous_title = gui.PUBLIC_TITLE
+    try:
+        os.environ.setdefault(gui.SHOW_INTRO_ENV, "false")
+        gui.PUBLIC_TITLE = title
+        yield
+    finally:
+        gui.PUBLIC_TITLE = previous_title
+        if previous_intro is None:
+            os.environ.pop(gui.SHOW_INTRO_ENV, None)
+
+
+def publish_navigation(tree, upload):
+    """Read shared links after upload and commit the group page last for retries."""
+    client, bucket, prefix = tree.client, tree.bucket, tree.prefix
+    public, group = tree.public, tree.group
+    with nullcontext() if tree.registered else publish_lock(client, bucket, prefix, name=PARENT_LOCK):
+        parents, missing = [], []
+        if not tree.registered:
+            navigation = SparseTree(client, bucket, prefix, public, group, tree.report_name, tree.keep)
+            navigation.restore_parents()
+            for folder in group.parents:
+                gui.index_folder(public / folder, root=public, static_parents=True)
+            missing = navigation.missing_navigation()
+            navigation.check_unchanged()
+            parents = [public / folder / name for folder in group.parents
+                       for name in ("index.html", "latest/index.html") if (public / folder / name).is_file()]
+            transfer_files(upload, parents)
+            create_missing_pages(navigation, missing)
+            tree.listings.update(navigation.listings)
+
+        pages = [public / group / name for name in ("index.html", "latest/index.html", ".modified_at")]
+        transfer_files(upload, pages)
+        for path in [*missing, *parents, *pages]:
+            if path.name != gui.INDEX_FILENAME or path.parent.name == gui.LATEST_DIRNAME:
+                continue
+            folder = path.parent.relative_to(public)
+            item = tree.listings[folder][0].get(gui.NAVIGATION_METADATA_FILENAME)
+            if item:
+                key = tree.key(folder, gui.NAVIGATION_METADATA_FILENAME)
+                if legacy_navigation(client, bucket, key, item):
+                    verify_index(client, bucket, tree.key(folder, gui.INDEX_FILENAME), path)
+                    client.delete_object(Bucket=bucket, Key=key, IfMatch=item["ETag"])
+
+
 def publish_job(args, client, credentials=None) -> None:
     if args.provider == "github":
         import github_adapter as provider
@@ -545,9 +610,22 @@ def publish_job(args, client, credentials=None) -> None:
     def upload(path):
         transfers.upload(path, prefix + path.relative_to(public).as_posix())
 
-    with publish_lock(client, bucket, prefix):
+    if group.parts[0] == LOCK_DIR:
+        raise ValueError("The S3 lock directory is reserved")
+    with publish_lock(client, bucket, prefix, name=GROUP_LOCKS + group.as_posix(),
+                      gate=prefix + LOCK_NAME), report_branding(args.public_title):
         tree = SparseTree(client, bucket, prefix, public, group, report_name, keep)
-        tree.restore()
+        files, folders = tree.list_folder(group)
+        new_group = not files and not folders
+        # A previous registration might still be repairing a partial group.
+        if not new_group and (gui.INDEX_FILENAME not in files or gui.LATEST_DIRNAME not in folders):
+            with publish_lock(client, bucket, prefix, name=PARENT_LOCK):
+                files, folders = tree.list_folder(group)
+        tree.restore_group((files, folders))
+
+        if not tree.registered:
+            parent_indexes = tree.validate_parent_paths()
+
         # Recursive listings are limited to data we replace or explicitly expire.
         scopes = [(group / "history").as_posix(), (group / report_name).as_posix()]
         scopes.extend((group / name).as_posix() for name in sorted(tree.expired))
@@ -562,25 +640,21 @@ def publish_job(args, client, credentials=None) -> None:
         transfers.copy_files(history, history_prefix,
                              (key for key in previous[history_scope] if key and not key.endswith("/")),
                              upload=False)
-        previous_intro = os.environ.get(gui.SHOW_INTRO_ENV)
-        previous_title = gui.PUBLIC_TITLE
-        try:
-            os.environ.setdefault(gui.SHOW_INTRO_ENV, "false")
-            gui.PUBLIC_TITLE = args.public_title
-            provider.build_report(public_dir=public, base_url=public_url,
-                                  public_title=args.public_title, skip_index=True)
-            for folder in sorted(tree.force, key=lambda value: len(value.parts), reverse=True):
-                gui.index_folder(public / folder, root=public, static_parents=True)
-            missing = tree.missing_navigation()
-        finally:
-            gui.PUBLIC_TITLE = previous_title
-            if previous_intro is None:
-                os.environ.pop(gui.SHOW_INTRO_ENV, None)
+        provider.build_report(public_dir=public, base_url=public_url,
+                              public_title=args.public_title, skip_index=True)
+        gui.index_folder(public / group, root=public, static_parents=True)
         result = json.loads(output_file_path().read_text(encoding="utf-8"))
         snapshot = Path(result["snapshot_dir"])
         if snapshot != public / group / report_name or not (snapshot / "index.html").is_file():
             raise RuntimeError("Core did not produce a report inside the public tree")
         tree.check_unchanged()
+        if not new_group and not tree.registered:
+            # Validate legacy caches before replacing live data. The actual
+            # registration must use fresh listings after the upload.
+            with TemporaryDirectory() as scratch:
+                legacy = SparseTree(client, bucket, prefix, Path(scratch), group, report_name, keep)
+                legacy.restore_parents()
+                legacy.check_parent_indexes(parent_indexes)
         for scope, objects in previous.items():
             current = inventory(client, bucket, prefix + scope + "/", include_markers=True)
             if fingerprint(current) != fingerprint(objects):
@@ -598,24 +672,7 @@ def publish_job(args, client, credentials=None) -> None:
         transfers.copy_files(history, history_prefix,
                              (path.relative_to(history).as_posix() for path in history.rglob("*") if path.is_file()),
                              upload=True)
-        navigation = [snapshot.parent / name for name in ("index.html", "latest/index.html", ".modified_at")]
-        parents = [public / folder / name for folder in sorted(tree.force - {group})
-                   for name in ("index.html", "latest/index.html") if (public / folder / name).is_file()]
-
-        # Register the group before its page can signal completion to a retry.
-        transfer_files(upload, parents)
-        create_missing_pages(tree, missing)
-        transfer_files(upload, navigation)
-        for path in [*missing, *parents, *navigation]:
-            if path.name != gui.INDEX_FILENAME or path.parent.name == gui.LATEST_DIRNAME:
-                continue
-            folder = path.parent.relative_to(public)
-            item = tree.listings[folder][0].get(gui.NAVIGATION_METADATA_FILENAME)
-            if item:
-                key = tree.key(folder, gui.NAVIGATION_METADATA_FILENAME)
-                if legacy_navigation(client, bucket, key, item):
-                    verify_index(client, bucket, tree.key(folder, gui.INDEX_FILENAME), path)
-                    client.delete_object(Bucket=bucket, Key=key, IfMatch=item["ETag"])
+        publish_navigation(tree, upload)
 
         def delete(item):
             key, etag = item

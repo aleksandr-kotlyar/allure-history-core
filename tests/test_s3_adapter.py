@@ -220,6 +220,42 @@ def test_invalid_lock_timeout_is_rejected_before_writing(store, monkeypatch, tim
     assert not store.writes
 
 
+@pytest.mark.parametrize("rollback", [False, True])
+def test_navigation_waits_for_active_group_before_validating_plan(tmp_path, store, monkeypatch, rollback):
+    plan = prepare(tmp_path, store)
+    if rollback:
+        s3.apply_plan(plan, store)
+    marker = "archive/" + s3.GROUP_LOCKS + "dev/qa-python/qa-mdsp-latest"
+    store.add(marker, b"active")
+    before = deepcopy(store.objects)
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
+    with pytest.raises(TimeoutError):
+        s3.apply_plan(plan, store, rollback=rollback)
+    assert store.objects == before
+
+    def complete_job(seconds):
+        assert "archive/" + s3.LOCK_NAME in store.objects
+        store.add("archive/index.html", b"new navigation")
+        store.delete_object(Bucket="reports", Key=marker, IfMatch=store.objects[marker]["ETag"])
+
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "5")
+    monkeypatch.setattr(s3, "sleep", complete_job)
+    with pytest.raises(RuntimeError, match="changed"):
+        s3.apply_plan(plan, store, rollback=rollback)
+    assert store.objects["archive/index.html"]["body"] == b"new navigation"
+
+
+def test_only_archive_lock_keys_are_excluded_from_inventory(store):
+    report = "archive/dev/qa-python/qa-mdsp-latest/job_123/"
+    attachment = s3.LOCK_DIR + "/groups/attachment"
+    store.add(report + attachment, b"report data")
+    store.add("archive/" + s3.GROUP_LOCKS + "other", b"publisher")
+    store.add("archive/" + s3.PARENT_LOCK, b"registration")
+    objects = s3.inventory(store, "reports", "archive/", root=True)
+    assert not any(key.startswith(s3.LOCK_DIR + "/") for key in objects)
+    assert attachment in s3.inventory(store, "reports", report)
+
+
 def test_lock_does_not_retry_permission_errors(store, monkeypatch):
     def denied(**kwargs):
         raise ClientError({"Error": {"Code": "AccessDenied"},

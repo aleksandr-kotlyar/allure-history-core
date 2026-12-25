@@ -21,6 +21,8 @@ from tests.test_s3_adapter import MemoryS3
 
 GROUP = "dev/project/browser name"
 ROOT = f"archive/{GROUP}"
+GROUP_LOCK = "archive/" + s3.GROUP_LOCKS + GROUP
+PARENT_LOCK = "archive/" + s3.PARENT_LOCK
 
 
 def embedded(page):
@@ -151,7 +153,7 @@ def test_s3_job_restores_builds_retains_publishes_and_comments_without_git(publi
                              "/" + gui.NAVIGATION_METADATA_FILENAME)) for key in client.reads)
     recursive = {prefix for prefix, delimiter in client.listings if delimiter is None}
     assert recursive == {f"{ROOT}/{name}/" for name in ("history", "job_1", "job_2", "job_3")}
-    assert "archive/" + s3.LOCK_NAME not in client.objects
+    assert not {GROUP_LOCK, PARENT_LOCK, "archive/" + s3.LOCK_NAME} & client.objects.keys()
     assert comments == ["https://reports.test/base/dev/project/browser%20name/job_3/"]
     if provider == "github":
         assert "report-url=" + comments[0] in Path("outputs").read_text()
@@ -209,13 +211,360 @@ def test_asset_upload_failure_keeps_old_history_and_reports_and_does_not_publish
     for key, item in before.items():
         assert client.objects[key] == item
     assert f"{ROOT}/job_3/index.html" not in client.objects
-    assert "archive/" + s3.LOCK_NAME not in client.objects
+    assert not {GROUP_LOCK, PARENT_LOCK, "archive/" + s3.LOCK_NAME} & client.objects.keys()
     assert not comments
+
+
+@pytest.mark.parametrize("state", ["empty", "partial", "registered"])
+def test_parallel_siblings_keep_both_links_and_histories(publication, monkeypatch, state):
+    args, client, restored, _ = publication
+    sibling = "dev/project/second"
+    monkeypatch.setenv("REPORTS_TO_KEEP", "0")
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
+    monkeypatch.setenv("GITHUB_RUN_ID", "13")
+    if state == "registered":
+        for i, group in enumerate([GROUP, sibling], 10):
+            with monkeypatch.context() as job:
+                job.setenv("GITHUB_RUN_ID", str(i))
+                job.setenv("ALLURE_HISTORY_GROUP_PATH", group)
+                seed = deepcopy(args)
+                seed.public_dir = f"seed-{i}"
+                s3.publish_job(seed, client)
+        client.writes.clear()
+    elif state == "empty":
+        for key in list(client.objects):
+            if key.startswith(ROOT + "/"):
+                del client.objects[key]
+
+    # Pause the first publisher during generation and complete a second
+    # publication before resuming the first. Each job has its own output file.
+    build = github_adapter.build_report
+
+    def overlap(**kwargs):
+        with monkeypatch.context() as job:
+            job.setattr(github_adapter, "build_report", build)
+            job.setenv("GITHUB_RUN_ID", "12")
+            job.setenv("ALLURE_HISTORY_GROUP_PATH", sibling)
+            job.setenv("ALLURE_HISTORY_OUTPUT_FILE", "second.json")
+            other = deepcopy(args)
+            other.public_dir = "second/public"
+            s3.publish_job(other, client)
+        build(**kwargs)
+
+    monkeypatch.setattr(github_adapter, "build_report", overlap)
+    s3.publish_job(args, client)
+
+    parent = "archive/dev/project/index.html"
+    html = client.objects[parent]["body"]
+    assert b'href="second/latest/"' in html and b'href="browser%20name/latest/"' in html
+    assert client.writes.count(("put", parent)) == (0 if state == "registered" else 2)
+    assert restored[-2:] == {
+        "empty": [None, None], "partial": [None, "previous trend"], "registered": ["new trend", "new trend"],
+    }[state]
+    for group, job_id in [(GROUP, 13), (sibling, 12)]:
+        assert client.objects[f"archive/{group}/history/history.json"]["body"] == b'"new trend"'
+        assert f"../job_{job_id}/".encode() in client.objects[f"archive/{group}/latest/index.html"]["body"]
+    assert not any(key.startswith("archive/" + s3.LOCK_DIR + "/") for key in client.objects)
+
+
+def test_report_lock_survives_until_rollback_finishes(publication, monkeypatch):
+    args, client, _, _ = publication
+    key = ROOT + "/job_3/index.html"
+    client.add(key, b"old report")
+    client.fail_key = key
+    client.fail_after_write = True
+    put = client.put_object
+    restored = []
+
+    def during_rollback(**kwargs):
+        if kwargs["Key"] == key and kwargs["Body"] == b"old report":
+            restored.append(GROUP_LOCK in client.objects)
+        return put(**kwargs)
+
+    monkeypatch.setattr(client, "put_object", during_rollback)
+    with pytest.raises(RuntimeError, match="lost upload response"):
+        s3.publish_job(args, client)
+    assert restored == [True]
+    assert GROUP_LOCK not in client.objects and PARENT_LOCK not in client.objects
+
+
+def test_lock_directory_is_reserved_only_at_archive_root(publication, monkeypatch):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", s3.LOCK_DIR + "/groups/dev")
+    with pytest.raises(ValueError, match="reserved"):
+        s3.publish_job(args, client)
+    assert not client.writes
+
+    sibling = "archive/dev/project/" + s3.LOCK_DIR
+    client.add(sibling + "/job_42/index.html", b"report")
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", GROUP)
+    s3.publish_job(args, client)
+    assert (s3.LOCK_DIR + "/latest/").encode() in client.objects["archive/dev/project/index.html"]["body"]
+
+
+def test_same_group_cannot_start_during_generation(publication, monkeypatch):
+    args, client, restored, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
+    build = github_adapter.build_report
+
+    def overlap(**kwargs):
+        other = deepcopy(args)
+        other.public_dir = "retry/public"
+        before = list(client.listings)
+        with pytest.raises(TimeoutError):
+            s3.publish_job(other, client)
+        assert client.listings == before
+        build(**kwargs)
+
+    monkeypatch.setattr(github_adapter, "build_report", overlap)
+    s3.publish_job(args, client)
+    assert restored == ["previous trend"]
+
+
+def test_legacy_group_rereads_navigation_after_waiting_for_registration(publication, monkeypatch):
+    args, client, _, _ = publication
+    client.add(PARENT_LOCK, b"repairing missing pages")
+
+    def repair(seconds):
+        client.add(ROOT + "/index.html", b"legacy group")
+        client.add(ROOT + "/latest/index.html", b"../job_2/")
+        client.add("archive/dev/project/index.html", b"links from another registration")
+        client.delete_object(Bucket="reports", Key=PARENT_LOCK, IfMatch=client.objects[PARENT_LOCK]["ETag"])
+
+    monkeypatch.setattr(s3, "sleep", repair)
+    s3.publish_job(args, client)
+    assert b"../job_3/" in client.objects[ROOT + "/latest/index.html"]["body"]
+    assert client.objects["archive/dev/project/index.html"]["body"] == b"links from another registration"
+
+
+def test_registration_ignores_expired_job_in_legacy_parent_pointer(publication, monkeypatch):
+    args, client, _, _ = publication
+    sibling = "archive/other/main"
+    cache = "archive/other/" + gui.NAVIGATION_METADATA_FILENAME
+    client.add(cache, b'{"version":1,"latest":{"path":"main/job_50","modified_at":""}}')
+    client.add(sibling + "/latest/index.html", b"../job_50/")
+    check = s3.SparseTree.check_unchanged
+
+    def advance(tree):
+        if PARENT_LOCK not in client.objects:
+            return check(tree)
+        client.add(sibling + "/job_51/index.html", b"new report")
+        client.add(sibling + "/latest/index.html", b"../job_51/")
+        del client.objects[sibling + "/job_50/index.html"]
+        check(tree)
+
+    monkeypatch.setattr(s3.SparseTree, "check_unchanged", advance)
+    s3.publish_job(args, client)
+    assert b'href="other/"' in client.objects["archive/index.html"]["body"]
+    assert client.objects[sibling + "/latest/index.html"]["body"] == b"../job_51/"
+
+
+def test_registration_can_race_with_legacy_sibling_migration(publication, monkeypatch):
+    args, client, _, _ = publication
+    sibling = "archive/dev/project/legacy"
+    cache = sibling + "/" + gui.NAVIGATION_METADATA_FILENAME
+    client.add(sibling + "/index.html", b"old GUI")
+    client.add(sibling + "/job_9/index.html", b"old report")
+    client.add(sibling + "/latest/index.html", b"old redirect")
+    client.add(cache, b'{"version":1,"latest":{"path":"job_9","modified_at":""}}')
+    check = s3.SparseTree.check_unchanged
+
+    def migrate(tree):
+        if PARENT_LOCK not in client.objects:
+            return check(tree)
+        client.add(sibling + "/index.html", b"new GUI")
+        del client.objects[cache]
+        check(tree)
+
+    monkeypatch.setattr(s3.SparseTree, "check_unchanged", migrate)
+    s3.publish_job(args, client)
+    assert b'href="legacy/latest/"' in client.objects["archive/dev/project/index.html"]["body"]
+
+
+@pytest.mark.parametrize("pause_at", ["job_3/app.js", "history/history.json"])
+def test_new_sibling_can_publish_during_first_upload(publication, monkeypatch, pause_at):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/one")
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
+    parent = "archive/new/project/index.html"
+    first = "archive/new/project/one/"
+    put = client.put_object
+
+    def overlap(**kwargs):
+        response = put(**kwargs)
+        if kwargs["Key"] == first + pause_at:
+            with monkeypatch.context() as job:
+                job.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/two")
+                job.setenv("GITHUB_RUN_ID", "4")
+                job.setenv("ALLURE_HISTORY_OUTPUT_FILE", "second.json")
+                other = deepcopy(args)
+                other.public_dir = "second/public"
+                s3.publish_job(other, client)
+
+            assert b'href="two/latest/"' in client.objects[parent]["body"]
+            assert b'href="one/' not in client.objects[parent]["body"]
+            assert first + "index.html" not in client.objects
+            assert first + "latest/index.html" not in client.objects
+        return response
+
+    monkeypatch.setattr(client, "put_object", overlap)
+    s3.publish_job(args, client)
+    assert client.writes.count(("put", parent)) == 2
+    for name, run_id in [("one", 3), ("two", 4)]:
+        root = f"archive/new/project/{name}"
+        assert f'href="{name}/latest/"'.encode() in client.objects[parent]["body"]
+        assert f"../job_{run_id}/".encode() in client.objects[root + "/latest/index.html"]["body"]
+        assert client.objects[root + "/history/history.json"]["body"] == b'"new trend"'
+
+
+@pytest.mark.parametrize("ancestor", ["archive", "archive/new"])
+def test_new_group_cannot_upload_inside_an_existing_report(publication, monkeypatch, ancestor):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/one")
+    client.add(ancestor + "/index.html", b"existing report")
+    client.add(ancestor + "/widgets/summary.json", b"{}")
+    before = deepcopy(client.objects)
+    with pytest.raises(ValueError, match="navigation root"):
+        s3.publish_job(args, client)
+    assert client.objects == before
+
+
+def test_registration_retry_uploads_without_holding_parent_lock(publication, monkeypatch):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/one")
+    client.fail_key = "archive/new/project/index.html"
+    with pytest.raises(RuntimeError, match="interrupted"):
+        s3.publish_job(args, client)
+
+    Path("job_3").rename("first-generation")
+    args.public_dir = "retry/public"
+    client.writes.clear()
+    s3.publish_job(args, client)
+    held = False
+    for action, key in client.writes:
+        if key == PARENT_LOCK:
+            held = action == "put"
+        elif "/history/" in key or "/job_3/" in key:
+            assert not held
+    assert b'href="one/latest/"' in client.objects["archive/new/project/index.html"]["body"]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_unfinished_subtree_is_not_registered_by_another_project(publication, monkeypatch, active):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/one")
+    client.add("archive/new/other/two/job_4/app.js", b"partial")
+    if active:
+        client.add("archive/" + s3.GROUP_LOCKS + "new/other/two", b"uploading")
+    s3.publish_job(args, client)
+    assert b'href="other/' not in client.objects["archive/new/index.html"]["body"]
+    assert "archive/new/other/index.html" not in client.objects
+
+
+def test_registration_does_not_link_failed_first_upload(publication, monkeypatch):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/one")
+    client.add("archive/new/project/two/job_4/app.js", b"partial")
+    s3.publish_job(args, client)
+    assert b'href="two/' not in client.objects["archive/new/project/index.html"]["body"]
+    assert "archive/new/project/two/index.html" not in client.objects
+
+
+@pytest.mark.parametrize("sibling, active", [
+    ("new/project/second", True), ("new/project/second", False), ("new/other/second", True),
+])
+def test_new_group_can_start_upload_while_a_sibling_checks_parents(publication, monkeypatch, sibling, active):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/first")
+    check = s3.SparseTree.check_unchanged
+
+    def start_sibling(tree):
+        if PARENT_LOCK in client.objects:
+            if active:
+                client.add("archive/" + s3.GROUP_LOCKS + sibling, b"active")
+            client.add(f"archive/{sibling}/job_4/app.js", b"uploading")
+        check(tree)
+
+    monkeypatch.setattr(s3.SparseTree, "check_unchanged", start_sibling)
+    s3.publish_job(args, client)
+    assert f"archive/{sibling}/job_4/app.js" in client.objects
+    html = client.objects["archive/new/project/index.html"]["body"]
+    assert b'href="first/latest/"' in html and b'href="second/' not in html
+
+
+def test_waiting_registration_lists_siblings_after_parent_lock(publication, monkeypatch):
+    args, client, _, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "new/project/one")
+    client.add(PARENT_LOCK, b"registering two")
+
+    def commit_sibling(seconds):
+        assert seconds > 0
+        # Before the upload only validate the destination path. Discovery of
+        # siblings must wait for the other registration to finish.
+        assert all(prefix.startswith("archive/new/project/one/") or
+                   (delimiter == "/" and prefix in {"archive/", "archive/new/", "archive/new/project/"})
+                   for prefix, delimiter in client.listings)
+        assert not client.reads
+        assert "archive/new/project/one/job_3/index.html" in client.objects
+        assert "archive/new/project/one/history/history.json" in client.objects
+        sibling = "archive/new/project/two"
+        client.add(sibling + "/job_4/index.html", b"report")
+        client.add(sibling + "/index.html", b"old GUI")
+        client.add(sibling + "/latest/index.html", b"redirect")
+        client.add("archive/new/project/index.html", b"first parent")
+        client.delete_object(Bucket="reports", Key=PARENT_LOCK, IfMatch=client.objects[PARENT_LOCK]["ETag"])
+
+    monkeypatch.setattr(s3, "sleep", commit_sibling)
+    s3.publish_job(args, client)
+    parent = "archive/new/project/index.html"
+    html = client.objects[parent]["body"]
+    assert b'href="one/latest/"' in html and b'href="two/latest/"' in html
+    acquired = client.writes.index(("put", PARENT_LOCK))
+    released = client.writes.index(("delete", PARENT_LOCK), acquired)
+    assert acquired < client.writes.index(("put", parent)) < released
+    assert s3.LOCK_DIR.encode() not in client.objects["archive/index.html"]["body"]
+
+
+def test_registration_tolerates_sibling_replacing_its_latest_report(publication, monkeypatch):
+    args, client, _, _ = publication
+    s3.publish_job(args, client)
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", "dev/project/new")
+    monkeypatch.setenv("GITHUB_RUN_ID", "4")
+    args.public_dir = "new/public"
+    check = s3.SparseTree.check_unchanged
+
+    def advance_sibling(tree):
+        if PARENT_LOCK not in client.objects:
+            return check(tree)
+        # The sibling publishes and expires its previous latest while
+        # the new group is rendering a link to the stable redirect.
+        client.add(ROOT + "/job_5/index.html", b"new report")
+        client.add(ROOT + "/index.html", b"updated group")
+        client.add(ROOT + "/latest/index.html", b"../job_5/")
+        del client.objects[ROOT + "/job_3/index.html"]
+        check(tree)
+
+    monkeypatch.setattr(s3.SparseTree, "check_unchanged", advance_sibling)
+    s3.publish_job(args, client)
+    html = client.objects["archive/dev/project/index.html"]["body"]
+    assert b'href="browser%20name/latest/"' in html and b'href="new/latest/"' in html
+    assert client.objects[ROOT + "/latest/index.html"]["body"] == b"../job_5/"
+
+
+def test_navigation_lock_blocks_report_before_history_and_releases_marker(publication, monkeypatch):
+    args, client, restored, _ = publication
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
+    with s3.navigation_lock(client, "reports", "archive/"):
+        before = deepcopy(client.objects)
+        with pytest.raises(TimeoutError):
+            s3.publish_job(args, client)
+        assert not restored and not client.reads
+        assert client.objects == before
 
 
 def test_busy_publisher_waits_and_restores_updated_history(publication, monkeypatch, capsys):
     args, client, restored, _ = publication
-    key = "archive/" + s3.LOCK_NAME
+    key = GROUP_LOCK
     client.add(key, b"another publisher")
     monkeypatch.delenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", raising=False)
 
@@ -468,7 +817,7 @@ def test_group_index_change_between_listing_and_read_aborts_before_upload(public
     monkeypatch.setattr(client, "get_object", change_index)
     with pytest.raises(RuntimeError, match="navigation changed"):
         s3.publish_job(args, client)
-    assert all(key.endswith(s3.LOCK_NAME) for _, key in client.writes)
+    assert all(key in {GROUP_LOCK, PARENT_LOCK} for _, key in client.writes)
 
 
 @pytest.mark.parametrize("run_id", ["3", "4"])
@@ -496,9 +845,11 @@ def test_existing_namespace_never_visits_parents_or_siblings(publication, monkey
     s3.publish_job(args, client)
 
     assert restored == ["previous trend", "new trend"]
+    assert heads.count("archive/" + s3.LOCK_NAME) == 1
+    heads.remove("archive/" + s3.LOCK_NAME)
     assert all(key.startswith(ROOT + "/") for key in client.reads + heads)
     assert all(prefix.startswith(ROOT + "/") for prefix, _ in client.listings)
-    assert all(key.startswith(ROOT + "/") or key == "archive/" + s3.LOCK_NAME for _, key in client.writes)
+    assert all(key.startswith(ROOT + "/") or key == GROUP_LOCK for _, key in client.writes)
     for key in before.keys() | client.objects.keys():
         if not key.startswith(ROOT + "/"):
             assert client.objects.get(key) == before.get(key)
@@ -763,7 +1114,7 @@ def test_changed_sources_are_rejected_before_report_upload(publication, monkeypa
     with pytest.raises((RuntimeError, ClientError)):
         s3.publish_job(args, client)
     assert client.objects[key]["body"] == b"changed during generation"
-    assert all(key.endswith(s3.LOCK_NAME) for _, key in client.writes)
+    assert all(key in {GROUP_LOCK, PARENT_LOCK} for _, key in client.writes)
     assert not comments
 
 
