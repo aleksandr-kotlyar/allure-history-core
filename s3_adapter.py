@@ -7,25 +7,27 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
-import mimetypes
 import os
 import re
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 import subprocess
 import sys
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from botocore.exceptions import BotoCoreError, ClientError
+
 from allure_history import http_base_url, index_reports
+from ci_adapter import env_or, output_file_path, report_group, report_name as job_report_name
 import generate_index as gui
 from prune_reports import DEFAULT_REPORTS_TO_KEEP, validate_retention
-from report_paths import path_segment, report_group_path
+from s3_transfer import HTML_HEADERS, ReportTransfers
 from s3_tree import MAX_NAVIGATION_BYTES, SparseTree, inventory, relative_key
 
 
 LOCK_NAME = ".allure-history-index.lock"
-HTML_HEADERS = {"ContentType": "text/html; charset=utf-8", "CacheControl": "no-cache"}
 BACKUP_HEADERS = ("ContentType", "CacheControl", "ContentEncoding", "ContentDisposition",
                   "ContentLanguage", "Metadata", "WebsiteRedirectLocation")
 
@@ -357,15 +359,41 @@ def rollback_targets(plan: dict, client, bucket: str, prefix: str, objects: dict
     return targets
 
 
+def acquire_lock(client, bucket: str, key: str) -> str:
+    value = env_or("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "300")
+    if not value.isdecimal():
+        raise ValueError("ALLURE_HISTORY_S3_LOCK_TIMEOUT must be a non-negative integer in seconds")
+    timeout = int(value)
+    deadline = monotonic() + timeout
+    owner = uuid4().hex.encode()
+    waiting = False
+    while not waiting or monotonic() < deadline:
+        try:
+            response = client.put_object(Bucket=bucket, Key=key, Body=owner, IfNoneMatch="*")
+            return response["ETag"]
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code")
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status != 412 and code not in {"PreconditionFailed", "ConditionalRequestConflict"}:
+                raise
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        if not waiting:
+            print(f"Waiting up to {timeout}s for lock s3://{bucket}/{key}", file=sys.stderr, flush=True)
+            waiting = True
+        sleep(min(1, remaining))
+    raise TimeoutError(f"Timed out after {timeout}s waiting for lock s3://{bucket}/{key}")
+
+
 @contextmanager
 def publish_lock(client, bucket: str, prefix: str):
-    # No expiry takeover: a killed publisher must be inspected before its lock is removed.
-    response = client.put_object(Bucket=bucket, Key=prefix + LOCK_NAME,
-                                 Body=uuid4().hex.encode(), IfNoneMatch="*")
+    key = prefix + LOCK_NAME
+    etag = acquire_lock(client, bucket, key)
     try:
         yield
     finally:
-        client.delete_object(Bucket=bucket, Key=prefix + LOCK_NAME, IfMatch=response["ETag"])
+        client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
 
 
 def apply_plan(path: Path, client, *, rollback: bool = False) -> None:
@@ -430,7 +458,7 @@ def transfer_files(operation, files) -> None:
 
 
 @contextmanager
-def protect_snapshot(client, bucket, prefix, previous, files, config):
+def protect_snapshot(client, bucket, prefix, previous, files, transfers):
     """Keep a local undo copy only when replacing a published snapshot."""
     if "index.html" not in previous:
         yield
@@ -440,14 +468,13 @@ def protect_snapshot(client, bucket, prefix, previous, files, config):
         backup = Path(directory)
         headers = {}
 
-        def save(key):
-            path = backup / key
-            path.parent.mkdir(parents=True, exist_ok=True)
+        def save_headers(key):
             meta = client.head_object(Bucket=bucket, Key=prefix + key, IfMatch=previous[key]["ETag"])
             headers[key] = {k: meta[k] for k in BACKUP_HEADERS if k in meta}
-            client.download_file(bucket, prefix + key, str(path), Config=config)
 
-        transfer_files(save, files & previous.keys())
+        replaced = files & previous.keys()
+        transfer_files(save_headers, replaced)
+        transfers.copy_files(backup, prefix, replaced, upload=False)
         try:
             yield
         except Exception:
@@ -456,8 +483,7 @@ def protect_snapshot(client, bucket, prefix, previous, files, config):
 
             def restore(key):
                 if key in headers:
-                    client.upload_file(str(backup / key), bucket, prefix + key,
-                                       ExtraArgs=headers[key], Config=config)
+                    transfers.upload(backup / key, prefix + key, headers[key])
                 elif key in current:
                     client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=current[key]["ETag"])
 
@@ -466,9 +492,7 @@ def protect_snapshot(client, bucket, prefix, previous, files, config):
             raise
 
 
-def publish_job(args, client) -> None:
-    from boto3.s3.transfer import TransferConfig
-
+def publish_job(args, client, credentials=None) -> None:
     if args.provider == "github":
         import github_adapter as provider
     else:
@@ -478,7 +502,7 @@ def publish_job(args, client) -> None:
     if not prefix:
         raise ValueError("Report publication requires a dedicated, non-root S3 prefix")
     public_url = http_base_url(args.public_url)
-    keep = int(provider.env_or("REPORTS_TO_KEEP", str(DEFAULT_REPORTS_TO_KEEP)))
+    keep = int(env_or("REPORTS_TO_KEEP", str(DEFAULT_REPORTS_TO_KEEP)))
     validate_retention(keep)
     provider.validate_runtime_commands()
     provider.ensure_results_present()
@@ -486,25 +510,12 @@ def publish_job(args, client) -> None:
     if public.exists() and any(public.iterdir()):
         raise ValueError("--public-dir must be empty; use a clean report workspace")
     public.mkdir(parents=True, exist_ok=True)
-    config = TransferConfig(use_threads=False)
-    group = report_group_path(os.environ.get("ALLURE_HISTORY_GROUP_PATH", ""),
-                              provider.report_env(), provider.report_branch())
-    report_name = "job_" + path_segment(provider.job_id(), "report ID")
-
-    def download(key):
-        destination = public / key
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        client.download_file(bucket, prefix + key, str(destination), Config=config)
+    transfers = ReportTransfers(client, bucket, credentials)
+    group = report_group(provider.report_branch())
+    report_name = job_report_name(provider.job_id())
 
     def upload(path):
-        key = path.relative_to(public).as_posix()
-        content_type, encoding = mimetypes.guess_type(path.name)
-        headers = {"ContentType": content_type or "application/octet-stream"}
-        if encoding:
-            headers["ContentEncoding"] = encoding
-        if path.suffix == ".html":
-            headers.update(HTML_HEADERS)
-        client.upload_file(str(path), bucket, prefix + key, ExtraArgs=headers, Config=config)
+        transfers.upload(path, prefix + path.relative_to(public).as_posix())
 
     with publish_lock(client, bucket, prefix):
         tree = SparseTree(client, bucket, prefix, public, group, report_name, keep)
@@ -518,8 +529,11 @@ def publish_job(args, client) -> None:
             if gui.INDEX_FILENAME not in previous[(group / name).as_posix()]:
                 raise RuntimeError(f"Refusing to prune incomplete {group / name}; run refresh-gui")
         history_scope = (group / "history").as_posix()
-        transfer_files(download, (history_scope + "/" + key for key in previous[history_scope]
-                                  if key and not key.endswith("/")))
+        history = public / history_scope
+        history_prefix = prefix + history_scope + "/"
+        transfers.copy_files(history, history_prefix,
+                             (key for key in previous[history_scope] if key and not key.endswith("/")),
+                             upload=False)
         previous_intro = os.environ.get(gui.SHOW_INTRO_ENV)
         previous_title = gui.PUBLIC_TITLE
         try:
@@ -534,7 +548,7 @@ def publish_job(args, client) -> None:
             gui.PUBLIC_TITLE = previous_title
             if previous_intro is None:
                 os.environ.pop(gui.SHOW_INTRO_ENV, None)
-        result = json.loads(provider.output_file_path().read_text(encoding="utf-8"))
+        result = json.loads(output_file_path().read_text(encoding="utf-8"))
         snapshot = Path(result["snapshot_dir"])
         if snapshot != public / group / report_name or not (snapshot / "index.html").is_file():
             raise RuntimeError("Core did not produce a report inside the public tree")
@@ -549,11 +563,13 @@ def publish_job(args, client) -> None:
         files = {path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*") if path.is_file()}
         if tree.retry_page is not None:
             client.put_object(Bucket=bucket, **tree.retry_page, **HTML_HEADERS)
-        with protect_snapshot(client, bucket, prefix + scope + "/", previous[scope], files, config):
-            transfer_files(upload, (snapshot / key for key in files if key != "index.html"))
+        snapshot_prefix = prefix + scope + "/"
+        with protect_snapshot(client, bucket, snapshot_prefix, previous[scope], files, transfers):
+            transfers.copy_files(snapshot, snapshot_prefix, files - {"index.html"}, upload=True)
             upload(snapshot / "index.html")
-        history = snapshot.parent / "history"
-        transfer_files(upload, (path for path in history.rglob("*") if path.is_file()))
+        transfers.copy_files(history, history_prefix,
+                             (path.relative_to(history).as_posix() for path in history.rglob("*") if path.is_file()),
+                             upload=True)
         navigation = set()
         for relative in tree.force:
             folder = public / relative
@@ -623,16 +639,17 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     import boto3
-    from botocore.exceptions import BotoCoreError, ClientError
 
     try:
+        if args.command == "publish-job":
+            session = boto3.Session()
+            publish_job(args, session.client("s3"), session.get_credentials())
+            return 0
         client = boto3.client("s3")
         if args.command in {"index", "refresh-gui"}:
             plan = prepare(args, client)
             if args.command == "refresh-gui":
                 apply_plan(plan, client)
-        elif args.command == "publish-job":
-            publish_job(args, client)
         else:
             apply_plan(args.plan.resolve(), client, rollback=args.command == "rollback")
         return 0

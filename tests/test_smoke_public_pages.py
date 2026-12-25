@@ -44,7 +44,6 @@ def test_wait_for_public_pages_retries_until_every_url_is_available():
 
 def test_custom_group_smoke_checks_every_parent_and_the_group_report_urls(monkeypatch):
     import allure_history
-    import smoke_public_pages
 
     expected = (
         "https://reports.test/prefix/dev/",
@@ -55,12 +54,21 @@ def test_custom_group_smoke_checks_every_parent_and_the_group_report_urls(monkey
     )
     calls = []
     monkeypatch.setattr(allure_history, "wait_for_public_pages", lambda urls, **kwargs: calls.append(urls))
-    monkeypatch.setattr(smoke_public_pages, "wait_for_public_pages", lambda urls, **kwargs: calls.append(urls))
     args = ["--base-url", "https://reports.test/prefix", "--group-path", "dev/project/browser name",
             "--report", "job_123"]
     assert allure_history.main(["smoke", *args]) == 0
-    assert smoke_public_pages.main(args) == 0
-    assert calls == [expected, expected]
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("option,value", [("--attempts", "0"), ("--delay-seconds", "-1")])
+def test_smoke_rejects_invalid_retry_options(option, value, capsys):
+    import allure_history
+
+    assert allure_history.main([
+        "smoke", "--base-url", "https://reports.test", "--group-path", "dev/main",
+        "--report", "job_1", option, value,
+    ]) == 1
+    assert "--attempts must be positive and --delay-seconds non-negative" in capsys.readouterr().err
 
 
 def test_wait_for_public_pages_reports_unavailable_urls():

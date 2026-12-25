@@ -1,5 +1,4 @@
 import shutil
-import sys
 from pathlib import Path
 
 
@@ -63,11 +62,3 @@ def prune_reports(path, keep=DEFAULT_REPORTS_TO_KEEP):
         f"kept {len(job_reports) - len(reports_to_delete)}"
     )
     return len(reports_to_delete)
-
-
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit("Usage: python3 prune_reports.py <reports_path> [reports_to_keep]")
-
-    reports_to_keep = int(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_REPORTS_TO_KEEP
-    prune_reports(sys.argv[1], reports_to_keep)

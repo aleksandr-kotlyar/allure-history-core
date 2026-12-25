@@ -76,10 +76,10 @@ def test_build_report_uses_github_environment_contract(tmp_path, monkeypatch):
             "https://github.com/aleksandr-kotlyar/allure-history-github",
             "--generator-version",
             "2026.2.11",
-            "--output-file",
-            "allure-history-output.json",
             "--generator-version-url",
             "https://github.com/aleksandr-kotlyar/allure-history-github/releases/tag/2026.2.11",
+            "--output-file",
+            "allure-history-output.json",
         ]
     ]
 
@@ -421,7 +421,7 @@ def test_concurrent_pages_jobs_rebuild_the_index_from_the_winning_push(tmp_path,
     monkeypatch.setenv("PAGES_BRANCH", "gh-pages")
 
     def build():
-        public = github_adapter.PAGES_PUBLIC_DIR
+        public = Path("pages-worktree/public")
         public.mkdir(exist_ok=True)
         (public / job).mkdir()
         (public / job / "index.html").write_text(job)

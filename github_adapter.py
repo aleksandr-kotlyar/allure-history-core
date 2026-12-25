@@ -1,48 +1,28 @@
 from __future__ import annotations
 
-import argparse
 import json
 import os
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 from allure_history import comment_status, load_summary_statistic, slug, utc_timestamp
-from pages_publish import copy_public_tree, push_pages
-from report_paths import public_report_url, report_group_path
+from ci_adapter import (
+    PAGES_WORKTREE, PUBLIC_DIR, copy_public_dir, ensure_git_available, env_or, git,
+    output_value, public_dir_path, report_command, report_group, report_name, require_env,
+    results_dir_path, run_adapter, run_command, validate_runtime_commands as validate_core_commands,
+)
+from pages_publish import checkout_pages, commit_staged_pages, push_pages
+from report_paths import public_report_url
 
 
-PAGES_WORKTREE = Path("pages-worktree")
-PAGES_PUBLIC_DIR = PAGES_WORKTREE / "public"
-PUBLIC_DIR = Path("public")
-RESULTS_DIR = Path("allure-results")
 JOB_ID_FILE = Path(".artifacts/jobid/jobid")
-OUTPUT_FILE = Path("allure-history-output.json")
 PR_MARKER = "<!-- github-allure-history-report -->"
-
-
-def require_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise RuntimeError(f"{name} is required")
-    return value
-
-
-def env_or(name: str, default: str) -> str:
-    value = os.environ.get(name, "").strip()
-    return value or default
 
 
 def pages_branch() -> str:
     return env_or("PAGES_BRANCH", "gh-pages")
-
-
-def report_env() -> str:
-    return env_or("ENV", "dev")
 
 
 def repository_parts() -> tuple[str, str]:
@@ -68,22 +48,6 @@ def job_id() -> str:
         if value:
             return value
     return require_env("GITHUB_RUN_ID")
-
-
-def report_dir_name() -> str:
-    return f"job_{job_id()}"
-
-
-def output_file_path() -> Path:
-    return Path(env_or("ALLURE_HISTORY_OUTPUT_FILE", str(OUTPUT_FILE)))
-
-
-def results_dir_path() -> Path:
-    return Path(env_or("ALLURE_HISTORY_RESULTS_DIR", str(RESULTS_DIR)))
-
-
-def public_dir_path() -> Path:
-    return Path(env_or("ALLURE_HISTORY_PUBLIC_DIR", str(PAGES_PUBLIC_DIR)))
 
 
 def server_url() -> str:
@@ -151,33 +115,9 @@ def generator_version_url() -> str:
     return ""
 
 
-def require_command(command: str, message: str) -> None:
-    if shutil.which(command):
-        return
-    raise RuntimeError(message)
-
-
 def validate_runtime_commands() -> None:
-    require_command(
-        "python3",
-        "Missing python3 in the core runtime image. "
-        "Use the default core image or provide python3 in your custom image.",
-    )
-    require_command(
-        "git",
-        "Missing git in the core runtime image. "
-        "Use the default core image or provide git in your custom image.",
-    )
-    require_command(
-        "allure-history",
-        "Missing allure-history command in the core runtime image. "
-        "Use the default core image or provide the wrapper entrypoint in your custom image.",
-    )
-    require_command(
-        "allure",
-        "Missing allure command in the core runtime image. "
-        "Use the default core image or provide Allure commandline in your custom image.",
-    )
+    ensure_git_available()
+    validate_core_commands()
 
 
 def ensure_results_present() -> None:
@@ -190,65 +130,8 @@ def ensure_results_present() -> None:
     )
 
 
-def run_command(
-    command: list[str],
-    *,
-    cwd: Path | None = None,
-    capture_output: bool = False,
-    check: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        command,
-        cwd=cwd,
-        check=check,
-        text=True,
-        capture_output=capture_output,
-    )
-
-
-def git(
-    *args: str,
-    cwd: Path | None = None,
-    check: bool = True,
-) -> subprocess.CompletedProcess[str]:
-    return run_command(["git", *args], cwd=cwd, check=check)
-
-
 def prepare_pages_worktree() -> None:
-    remote_url = repository_remote_url()
-    branch = pages_branch()
-
-    print(f"Preparing GitHub Pages worktree for branch '{branch}'.")
-    result = git(
-        "ls-remote",
-        "--exit-code",
-        "--heads",
-        remote_url,
-        f"refs/heads/{branch}",
-        check=False,
-    )
-
-    if result.returncode == 0:
-        git(
-            "clone",
-            "--single-branch",
-            "--branch",
-            branch,
-            remote_url,
-            str(PAGES_WORKTREE),
-        )
-        return
-
-    if result.returncode == 2:
-        print(f"Storage branch '{branch}' does not exist; creating it.")
-        git("init", str(PAGES_WORKTREE))
-        git("-C", str(PAGES_WORKTREE), "remote", "add", "origin", remote_url)
-        git("-C", str(PAGES_WORKTREE), "checkout", "--orphan", branch)
-        return
-
-    raise RuntimeError(
-        f"Failed to check storage branch '{branch}'. Verify repository access."
-    )
+    checkout_pages(PAGES_WORKTREE, pages_branch(), repository_remote_url(), git)
 
 
 def build_report(*, public_dir: Path | None = None, base_url: str = "", public_title: str = "",
@@ -257,70 +140,13 @@ def build_report(*, public_dir: Path | None = None, base_url: str = "", public_t
     ensure_results_present()
 
     jid = job_id()
-    env_name = report_env()
-    branch = report_branch()
-    stamp = utc_timestamp()
-
-    group_path = os.environ.get("ALLURE_HISTORY_GROUP_PATH", "")
-    group = report_group_path(group_path, env_name, branch)
-    print(
-        f"Building Allure report for group '{group.as_posix()}', run '{jid}'."
-    )
-    command = [
-        "allure-history",
-        "build-report",
-        "--results-dir",
-        str(results_dir_path()),
-        "--public-dir",
-        str(public_dir if public_dir is not None else public_dir_path()),
-        "--environment",
-        env_name,
-        "--branch",
-        branch,
-        "--report-id",
-        jid,
-        "--pages-base-url",
-        base_url or pages_base_url(),
-        "--ci-name",
-        "GitHub Actions",
-        "--ci-type",
-        "github",
-        "--build-url",
-        build_url(),
-        "--build-name",
-        f"GitHub Actions Run {jid}",
-        "--modified-at",
-        stamp,
-        "--reports-to-keep",
-        env_or("REPORTS_TO_KEEP", "30"),
-        "--public-title",
-        public_title or "allure-history-github",
-        "--publisher-title",
-        "Allure History GitHub",
-        "--pages-name",
-        "GitHub Pages",
-        "--generator-name",
-        "allure-history-github",
-        "--generator-url",
-        "https://github.com/aleksandr-kotlyar/allure-history-github",
-        "--generator-version",
-        generator_version(),
-        "--output-file",
-        str(output_file_path()),
-    ]
-    version_url = generator_version_url()
-    if version_url:
-        command.extend(["--generator-version-url", version_url])
-    if group_path:
-        command.extend(["--group-path", group_path])
-    if skip_index:
-        command.append("--skip-index")
-
-    run_command(command)
-
-
-def copy_public_dir() -> None:
-    copy_public_tree(public_dir_path(), PUBLIC_DIR)
+    run_command(report_command(
+        provider="GitHub", ci_name="GitHub Actions", branch=report_branch(),
+        job_id=jid, modified_at=utc_timestamp(), base_url=base_url or pages_base_url(),
+        build_url=build_url(), build_name=f"GitHub Actions Run {jid}",
+        version=generator_version(), version_url=generator_version_url(),
+        public_dir=public_dir, public_title=public_title, skip_index=skip_index,
+    ))
 
 
 def publish_pages_worktree() -> None:
@@ -346,58 +172,22 @@ def publish_pages_worktree() -> None:
 def commit_pages() -> bool:
     git("-C", str(PAGES_WORKTREE), "add", "public")
 
-    diff_result = git(
-        "-C",
-        str(PAGES_WORKTREE),
-        "diff",
-        "--cached",
-        "--quiet",
-        check=False,
+    return commit_staged_pages(
+        PAGES_WORKTREE, git,
+        lambda: f"Publish Allure report for run {require_env('GITHUB_RUN_ID')} [skip ci]",
     )
-    if diff_result.returncode == 0:
-        print("No Pages changes to publish.")
-        return False
-    if diff_result.returncode != 1:
-        raise RuntimeError("Failed to check staged Pages changes.")
-
-    git(
-        "-C",
-        str(PAGES_WORKTREE),
-        "commit",
-        "-m",
-        f"Publish Allure report for run {require_env('GITHUB_RUN_ID')} [skip ci]",
-    )
-    return True
-
-
-def output_data() -> dict[str, object]:
-    try:
-        data = json.loads(output_file_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def report_url() -> str:
-    data = output_data()
-    value = data.get("report_url")
-    if isinstance(value, str) and value:
-        return value
-
-    return public_report_url(
-        pages_base_url(),
-        report_group_path(os.environ.get("ALLURE_HISTORY_GROUP_PATH", ""), report_env(), report_branch()),
-        report_dir_name(),
+    return output_value("report_url") or public_report_url(
+        pages_base_url(), report_group(report_branch()), report_name(job_id()),
     )
 
 
 def summary_path() -> Path:
-    data = output_data()
-    value = data.get("snapshot_dir")
-    if isinstance(value, str) and value:
-        return Path(value) / "widgets" / "summary.json"
-    group = report_group_path(os.environ.get("ALLURE_HISTORY_GROUP_PATH", ""), report_env(), report_branch())
-    return public_dir_path() / group / report_dir_name() / "widgets" / "summary.json"
+    snapshot = output_value("snapshot_dir")
+    report = Path(snapshot) if snapshot else public_dir_path() / report_group(report_branch()) / report_name(job_id())
+    return report / "widgets" / "summary.json"
 
 
 def render_comment_body(url: str, statistic: dict[str, int]) -> str:
@@ -556,38 +346,14 @@ def publish_job() -> None:
     comment_pr()
 
 
-def parser() -> argparse.ArgumentParser:
-    root = argparse.ArgumentParser(
-        description="GitHub adapter helpers for publishing Core Allure History reports."
-    )
-    commands = root.add_subparsers(dest="command", required=True)
-
-    commands.add_parser("prepare-pages-worktree").set_defaults(
-        handler=lambda _args: prepare_pages_worktree()
-    )
-    commands.add_parser("build-report").set_defaults(
-        handler=lambda _args: build_report()
-    )
-    commands.add_parser("publish-pages-worktree").set_defaults(
-        handler=lambda _args: publish_pages_worktree()
-    )
-    commands.add_parser("comment-pr").set_defaults(
-        handler=lambda _args: comment_pr()
-    )
-    commands.add_parser("publish-job").set_defaults(
-        handler=lambda _args: publish_job()
-    )
-    return root
-
-
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(sys.argv[1:] if argv is None else argv)
-    try:
-        args.handler(args)
-    except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError) as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    return 0
+    return run_adapter(argv, "GitHub adapter helpers for publishing Core Allure History reports.", {
+        "prepare-pages-worktree": prepare_pages_worktree,
+        "build-report": build_report,
+        "publish-pages-worktree": publish_pages_worktree,
+        "comment-pr": comment_pr,
+        "publish-job": publish_job,
+    })
 
 
 if __name__ == "__main__":

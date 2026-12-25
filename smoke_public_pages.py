@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import sys
 import time
 from collections.abc import Callable
@@ -92,42 +91,3 @@ def wait_for_public_pages(
         "Public Pages smoke failed: "
         + "; ".join(f"{url}: {error}" for url, error in failures.items())
     )
-
-
-def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Verify published static Pages navigation and report URLs."
-    )
-    parser.add_argument("--base-url", required=True)
-    parser.add_argument("--environment", default="")
-    parser.add_argument("--branch", default="")
-    parser.add_argument("--group-path", default="")
-    parser.add_argument("--report", required=True)
-    parser.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS)
-    parser.add_argument("--delay-seconds", type=float, default=DEFAULT_DELAY_SECONDS)
-    return parser.parse_args(argv)
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(sys.argv[1:] if argv is None else argv)
-
-    if args.attempts < 1 or args.delay_seconds < 0:
-        raise SystemExit("--attempts must be positive and --delay-seconds non-negative")
-
-    urls = public_page_urls(
-        args.base_url,
-        args.environment,
-        args.branch,
-        args.report,
-        group_path=args.group_path,
-    )
-    wait_for_public_pages(
-        urls,
-        attempts=args.attempts,
-        delay_seconds=args.delay_seconds,
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

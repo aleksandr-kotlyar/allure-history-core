@@ -195,13 +195,41 @@ def test_stale_plan_refuses_to_publish_before_any_index_is_changed(tmp_path, sto
     assert all(key.endswith(s3.LOCK_NAME) for _, key in store.writes)
 
 
-def test_another_publisher_holds_lock_and_it_is_not_taken_over(tmp_path, store):
+@pytest.mark.parametrize("timeout", [0, 3])
+def test_busy_lock_times_out_without_taking_over(tmp_path, store, monkeypatch, timeout):
     plan_path = prepare(tmp_path, store)
     store.add("archive/" + s3.LOCK_NAME, b"another publisher")
     before = deepcopy(store.objects)
-    with pytest.raises(ClientError, match="PreconditionFailed"):
+    waits = []
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", str(timeout))
+    monkeypatch.setattr(s3, "monotonic", lambda: sum(waits))
+    monkeypatch.setattr(s3, "sleep", waits.append)
+    with pytest.raises(TimeoutError, match=f"Timed out after {timeout}s"):
         s3.apply_plan(plan_path, store)
+    assert sum(waits) == timeout
     assert store.objects == before
+    assert not store.writes
+
+
+@pytest.mark.parametrize("timeout", ["-1", "later"])
+def test_invalid_lock_timeout_is_rejected_before_writing(store, monkeypatch, timeout):
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", timeout)
+    with pytest.raises(ValueError, match="ALLURE_HISTORY_S3_LOCK_TIMEOUT"):
+        with s3.publish_lock(store, "reports", "archive/"):
+            pytest.fail("invalid timeout accepted")
+    assert not store.writes
+
+
+def test_lock_does_not_retry_permission_errors(store, monkeypatch):
+    def denied(**kwargs):
+        raise ClientError({"Error": {"Code": "AccessDenied"},
+                           "ResponseMetadata": {"HTTPStatusCode": 403}}, "PutObject")
+
+    monkeypatch.setattr(store, "put_object", denied)
+    monkeypatch.setattr(s3, "sleep", lambda _: pytest.fail("retried AccessDenied"))
+    with pytest.raises(ClientError, match="AccessDenied"):
+        with s3.publish_lock(store, "reports", "archive/"):
+            pytest.fail("lock not acquired")
 
 
 @pytest.mark.parametrize("after_write", [False, True])
@@ -291,10 +319,14 @@ def test_botocore_supports_conditional_lock_acquisition_and_release(monkeypatch)
     client = boto3.Session().client("s3", region_name="us-east-1", endpoint_url="https://unused.test",
                                     aws_access_key_id="synthetic", aws_secret_access_key="synthetic")
     monkeypatch.setattr(s3, "uuid4", lambda: argparse.Namespace(hex="owner"))
+    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "10")
+    monkeypatch.setattr(s3, "sleep", lambda _: None)
+    request = {"Bucket": "reports", "Key": "archive/" + s3.LOCK_NAME,
+               "Body": b"owner", "IfNoneMatch": "*"}
     with Stubber(client) as stub:
-        stub.add_response("put_object", {"ETag": '"lock-etag"'},
-                          {"Bucket": "reports", "Key": "archive/" + s3.LOCK_NAME,
-                           "Body": b"owner", "IfNoneMatch": "*"})
+        stub.add_client_error("put_object", "ConditionalRequestConflict", http_status_code=409,
+                              expected_params=request)
+        stub.add_response("put_object", {"ETag": '"lock-etag"'}, request)
         stub.add_response("delete_object", {},
                           {"Bucket": "reports", "Key": "archive/" + s3.LOCK_NAME,
                            "IfMatch": '"lock-etag"'})

@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import sys
 from dataclasses import dataclass
 from datetime import datetime
 from html import escape
@@ -1577,20 +1576,3 @@ def index_tree(
 
     return [index_folder(folder, root=path, output_dir=output_dir,
                          report_base_url=report_base_url) for folder in iter_index_folders(path)]
-
-
-def main(argv: list[str]) -> int:
-    if len(argv) == 3 and argv[1] == "--recursive":
-        index_tree(argv[2])
-        return 0
-
-    if len(argv) != 2:
-        print("Usage: python3 generate_index.py [--recursive] <folder>", file=sys.stderr)
-        return 2
-
-    index_folder(argv[1])
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))

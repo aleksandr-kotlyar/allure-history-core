@@ -184,6 +184,12 @@ default to visible in the legacy Pages flow. License notices remain in source.
 
 ## Publishing reports to S3
 
+The Core image includes boto3 and
+[s5cmd 2.4.2](https://github.com/terryrankine/s5cmd/releases/tag/v2.4.2)
+for Linux amd64 and arm64. GitLab and GitHub runners need no separate
+installation. If you build your own image, include this version of
+`s5cmd` on `PATH` for `publish-job`.
+
 `publish-job` uses S3 as the persistent backend for the complete report cycle:
 restore the current group's history, generate a new report through Core, apply
 per-group retention, upload the report/history, update navigation along that
@@ -233,10 +239,14 @@ Core migrates a page when it writes that page. It verifies the uploaded HTML
 before deleting a recognised legacy JSON file with its original ETag.
 Existing neighbouring pages are left alone. New pages need no separate JSON.
 
-Uploads use bounded parallel transfers for the new snapshot, group history,
-navigation along the updated path and any missing link destinations.
-Content types are set for new files. Expired data is removed only after all these
-uploads succeed. With a positive limit, S3 sorts job IDs numerically (ties by
+Core sends explicit file lists to `s5cmd run` for batch uploads of report
+assets and history, history downloads and backups before a retry. Each
+batch uses the endpoint, region and credentials resolved by boto3. Core
+uploads the report entry page only after all assets succeed.
+
+Boto3 handles single files, navigation, conditional writes, locks, rollback
+and deletion. Expired data is removed only after publication succeeds.
+With a positive limit, S3 sorts job IDs numerically (ties by
 folder name) and rejects a new ID outside that window before generation.
 `REPORTS_TO_KEEP=0` disables the window. Changing `group-path` creates a new
 group and preserves existing groups.
@@ -244,9 +254,15 @@ group and preserves existing groups.
 Publication requires a **dedicated non-root prefix**, exclusively owned by this
 tree. Do not choose a prefix containing unrelated storage, or use overlapping
 prefixes for independent publishers. All publishers must share the same prefix
-and conditional lock, including the navigation commands below. A busy prefix
-fails rather than overwriting a publisher's work. AWS credentials, endpoint and
-addressing-style configuration use the standard boto3 chain.
+and conditional lock, including the navigation commands below. AWS credentials,
+endpoint and addressing-style configuration use the standard boto3 chain.
+
+If the prefix is busy, the next job retries once per second for up to 300 seconds.
+Set `ALLURE_HISTORY_S3_LOCK_TIMEOUT` to a whole number of seconds in the job
+environment to change the wait. Use `0` for a single attempt. A timeout fails
+the waiting job and leaves the current publisher's lock intact. Once the lock is
+acquired, `publish-job` reads the latest history. A saved navigation plan still
+needs to match the current tree.
 
 When replacing an existing snapshot, the publisher downloads the files it will
 overwrite to temporary storage. If a snapshot upload fails, it restores those

@@ -9,12 +9,14 @@ cp tests/fixtures/allure-results/smoke-result.json "$smoke_dir/allure-results/"
 
 docker run --rm --entrypoint sh "$image" -ec '
   test -s /usr/share/licenses/allure-history-core/LICENSE
+  test -s /usr/share/licenses/s5cmd/LICENSE
+  test "$(s5cmd version)" = "v2.4.2-7ba771a"
   allure-history --help >/dev/null
   allure-history-github --help >/dev/null
   allure-history-gitlab --help >/dev/null
   allure-history-s3 --help >/dev/null
   python3 -c "import boto3"
-  s5cmd version
+  allure-history-s3-refresh-gui --help >/dev/null
 '
 
 docker run --rm --user "$(id -u):$(id -g)" \

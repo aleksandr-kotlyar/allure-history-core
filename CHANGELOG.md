@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Changed
+
+- Core bundles checksum-verified `terryrankine/s5cmd` 2.4.2 for batch transfers
+  of S3 report files, history and retry backups. Custom images need this
+  binary on `PATH` for `publish-job`. Boto3 still handles navigation, locking,
+  rollback and deletion.
+
+### Removed
+
+- The image no longer installs `curl`. Custom jobs that invoke it must
+  provide it in their own image.
+- Removed the standalone Python entry points for smoke checks, indexing
+  and pruning. Use `allure-history smoke` for Pages checks. `build-report`
+  handles indexing and retention. `allure-history index` creates a separate
+  preview and does not update the source tree.
+
 ## 2026.13.0 (2026-12-13)
 
 Publish Allure reports directly to S3 from GitLab CI or GitHub Actions.

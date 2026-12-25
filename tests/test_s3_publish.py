@@ -3,6 +3,9 @@ from copy import deepcopy
 from io import BytesIO
 import json
 from pathlib import Path
+import shlex
+import subprocess
+from types import SimpleNamespace
 
 from botocore.exceptions import ClientError
 import pytest
@@ -27,6 +30,29 @@ def embedded(page):
 
 
 class PublishingS3(MemoryS3):
+    meta = SimpleNamespace(endpoint_url="https://store.test", region_name="us-east-1",
+                           config=SimpleNamespace(s3={"addressing_style": "path"}))
+
+    def run_batch(self, command, *, input, env, check, encoding):
+        assert command == ["s5cmd", "--log", "error", "run"]
+        assert check and encoding == "utf-8"
+        assert env["S3_ENDPOINT_URL"] == self.meta.endpoint_url
+        assert env["AWS_REGION"] == self.meta.region_name
+        assert env["S3_ADDRESSING_STYLE"] == "path"
+        batch = [shlex.split(line) for line in input.splitlines()]
+        self.batches.append(batch)
+        flags = {"--content-type": "ContentType", "--content-encoding": "ContentEncoding",
+                 "--cache-control": "CacheControl"}
+        for args in batch:
+            assert args[:2] == ["cp", "--raw"]
+            source, target = args[-2:]
+            if source.startswith("s3://reports/"):
+                self.download_file("reports", source.removeprefix("s3://reports/"), target)
+            else:
+                assert target.startswith("s3://reports/")
+                headers = {flags[k]: v for k, v in zip(args[2:-2:2], args[3:-2:2], strict=True)}
+                self.upload_file(source, "reports", target.removeprefix("s3://reports/"), ExtraArgs=headers)
+
     def download_file(self, bucket, key, filename, **kwargs):
         Path(filename).write_bytes(self.get_object(Bucket=bucket, Key=key)["Body"].read())
 
@@ -38,6 +64,7 @@ class PublishingS3(MemoryS3):
 def publication(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     client = PublishingS3()
+    client.batches = []
     for number in (1, 2):
         client.add(f"{ROOT}/job_{number}/index.html", b"old report", ContentType="text/html")
         client.add(f"{ROOT}/job_{number}/data/log.txt", b"old attachment")
@@ -66,6 +93,8 @@ def publication(tmp_path, monkeypatch):
     comments = []
 
     def generate(command, **kwargs):
+        if command[0] == "s5cmd":
+            return client.run_batch(command, **kwargs)
         previous = results / "history/history.json"
         restored.append(json.loads(previous.read_text()) if previous.is_file() else None)
         output = Path(command[4])
@@ -129,6 +158,35 @@ def test_s3_job_restores_builds_retains_publishes_and_comments_without_git(publi
         assert f"public-dir={Path(args.public_dir).resolve()}" in Path("outputs").read_text()
 
 
+def test_s5cmd_batches_only_selected_history_and_assets_before_entry_page(publication):
+    args, client, _, _ = publication
+    s3.publish_job(args, client)
+    downloads, uploads = client.batches
+    assert {cmd[-2] for cmd in downloads} == {
+        f"s3://reports/{ROOT}/history/{name}.json" for name in ("history", "obsolete")
+    }
+    assert {cmd[-1] for cmd in uploads} == {
+        f"s3://reports/{ROOT}/job_3/{key}" for key in
+        (".modified_at", "app.js", "data/log.txt", "history/history.json", "widgets/summary.json")
+    }
+    entry = client.writes.index(("put", f"{ROOT}/job_3/index.html"))
+    assert all(("put", cmd[-1].removeprefix("s3://reports/")) in client.writes[:entry] for cmd in uploads)
+
+
+def test_failed_batch_download_aborts_publication_and_releases_lock(publication, monkeypatch):
+    args, client, restored, comments = publication
+    before = deepcopy(client.objects)
+
+    def fail(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(client, "run_batch", fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        s3.publish_job(args, client)
+    assert not restored and not comments
+    assert client.objects == before
+
+
 def test_generation_failure_leaves_remote_reports_history_and_navigation_intact(publication, monkeypatch):
     args, client, _, comments = publication
     before = deepcopy(client.objects)
@@ -155,13 +213,24 @@ def test_asset_upload_failure_keeps_old_history_and_reports_and_does_not_publish
     assert not comments
 
 
-def test_busy_prefix_refuses_publication(publication):
-    args, client, _, _ = publication
-    client.add("archive/" + s3.LOCK_NAME, b"another publisher")
-    before = deepcopy(client.objects)
-    with pytest.raises(ClientError):
-        s3.publish_job(args, client)
-    assert client.objects == before
+def test_busy_publisher_waits_and_restores_updated_history(publication, monkeypatch, capsys):
+    args, client, restored, _ = publication
+    key = "archive/" + s3.LOCK_NAME
+    client.add(key, b"another publisher")
+    monkeypatch.delenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", raising=False)
+
+    def finish_first_job(seconds):
+        assert seconds > 0
+        assert not client.listings and not client.reads and not client.writes
+        client.add(f"{ROOT}/history/history.json", b'"just published"')
+        client.delete_object(Bucket="reports", Key=key, IfMatch=client.objects[key]["ETag"])
+
+    monkeypatch.setattr(s3, "sleep", finish_first_job)
+    s3.publish_job(args, client)
+    assert "300s" in capsys.readouterr().err
+    assert restored == ["just published"]
+    assert key not in client.objects
+    assert f"{ROOT}/job_3/index.html" in client.objects
 
 
 def test_full_report_publication_requires_an_owned_prefix(publication):
@@ -599,6 +668,11 @@ def test_failed_retry_restores_live_report(publication, after_write):
     client.fail_after_write = after_write
     with pytest.raises(RuntimeError, match="synthetic"):
         s3.publish_job(args, client)
+    _, backup, uploads = client.batches
+    assert {cmd[-2] for cmd in backup} == {
+        f"s3://reports/{ROOT}/job_3/{name}" for name in ("index.html", "widgets/summary.json", "app.js")
+    }
+    assert all(cmd[-1].startswith(f"s3://reports/{ROOT}/job_3/") for cmd in uploads)
     assert client.objects == before
     assert not comments
 

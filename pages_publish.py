@@ -16,6 +16,31 @@ def copy_public_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination)
 
 
+def checkout_pages(worktree: Path, branch: str, remote_url: str, git: Callable) -> None:
+    print(f"Preparing Pages worktree for branch '{branch}'.")
+    result = git("ls-remote", "--exit-code", "--heads", remote_url, f"refs/heads/{branch}", check=False)
+    if result.returncode == 0:
+        git("clone", "--single-branch", "--branch", branch, remote_url, str(worktree))
+    elif result.returncode == 2:
+        print(f"Storage branch '{branch}' does not exist; creating it.")
+        git("init", str(worktree))
+        git("-C", str(worktree), "remote", "add", "origin", remote_url)
+        git("-C", str(worktree), "checkout", "--orphan", branch)
+    else:
+        raise RuntimeError(f"Failed to check storage branch '{branch}'. Verify repository access.")
+
+
+def commit_staged_pages(worktree: Path, git: Callable, message: Callable[[], str]) -> bool:
+    diff = git("-C", str(worktree), "diff", "--cached", "--quiet", check=False)
+    if diff.returncode == 0:
+        print("No Pages changes to publish.")
+        return False
+    if diff.returncode != 1:
+        raise RuntimeError("Failed to check staged Pages changes.")
+    git("-C", str(worktree), "commit", "-m", message())
+    return True
+
+
 def push_pages(
     worktree: Path,
     branch: str,
