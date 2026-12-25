@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from io import BytesIO
 import json
 from pathlib import Path
 
@@ -79,6 +81,30 @@ def read_inline(stream) -> bytes | None:
     return bytes(data[:end])
 
 
+def valid_row(row: object) -> bool:
+    if (not isinstance(row, dict) or not isinstance(row.get("modified_at"), str)
+            or not gui.parse_modified_at(row["modified_at"])
+            or "statistic" not in row or "duration" not in row):
+        return False
+    counts, duration = row["statistic"], row["duration"]
+    if counts is None:
+        return duration is None
+    return (isinstance(counts, dict) and "total" in counts
+            and counts.keys() <= {"total", *gui.SUMMARY_STATUSES}
+            and all(type(value) is int and value >= 0 for value in counts.values())
+            and (duration is None or gui.numeric_value(duration) is not None))
+
+
+def restore_row(report: Path, row: dict) -> None:
+    """Give the existing renderer the same local inputs as live discovery."""
+    (report / "widgets").mkdir(parents=True, exist_ok=True)
+    (report / gui.INDEX_FILENAME).touch()
+    (report / gui.MODIFIED_AT_FILENAME).write_text(row["modified_at"], encoding="utf-8")
+    if row["statistic"] is not None:
+        summary = {"statistic": row["statistic"], "time": {"duration": row["duration"]}}
+        (report / gui.SUMMARY_FILENAME).write_text(json.dumps(summary), encoding="utf-8")
+
+
 class SparseTree:
     """Materialize small metadata and remember exactly which sources were read.
 
@@ -96,6 +122,7 @@ class SparseTree:
         self.metadata_etags = {}
         self.cache_folders = set()
         self.expired = set()
+        self.retry_page = None
         self.force = {Path(), group, *group.parents}
 
     def key(self, folder: Path, name: str = "") -> str:
@@ -130,6 +157,35 @@ class SparseTree:
             raise
         self.metadata_etags[key] = response["ETag"]
         return True
+
+    def group_rows(self, files: dict, folders: set[str]) -> dict:
+        page = files.get(gui.INDEX_FILENAME)
+        if not page:
+            return {}
+        key = self.key(self.group, gui.INDEX_FILENAME)
+        response = self.client.get_object(Bucket=self.bucket, Key=key)
+        with closing(response["Body"]) as stream:
+            # check_unchanged re-lists the group, including this ETag.
+            if response["ETag"] != page["ETag"]:
+                raise RuntimeError("S3 navigation changed while reading the index; refusing to publish")
+            html = stream.read() if self.report_name in folders else None
+            try:
+                data = read_inline(BytesIO(html) if html is not None else stream)
+                record = json.loads(data) if data else None
+            except ValueError:
+                return {}
+        if not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1:
+            return {}
+        rows = record.get("reports")
+        if not isinstance(rows, dict):
+            return {}
+        if html is not None and self.report_name in rows:
+            # Invalidate just this row before overwriting a snapshot. A failed
+            # retry must not leave the old statistics in use for the next job.
+            del rows[self.report_name]
+            self.retry_page = {"Key": key, "IfMatch": page["ETag"],
+                               "Body": html.replace(data, gui.encode_navigation(record).encode(), 1)}
+        return {name: row for name, row in rows.items() if valid_row(row)}
 
     def restore_cached(self, folder: Path) -> bool:
         if folder.name.startswith(gui.JOB_PREFIX) or gui.report_datetime(folder) is not None:
@@ -228,10 +284,11 @@ class SparseTree:
                 (local / gui.MODIFIED_AT_FILENAME).write_text(files[gui.INDEX_FILENAME]["LastModified"].isoformat())
             return
 
-        # Prefixes appear as soon as the first asset lands. The entry page
-        # is uploaded last and marks completion of a new snapshot.
+        # Only live prefixes can supply names. Cached rows represent completed
+        # snapshots. New or uncached jobs still need their entry page checked.
+        rows = self.group_rows(files, folders) if folder == self.group else {}
         folders = {name for name in folders
-                   if not name.startswith("job_") or self.has_entry_page(folder / name)}
+                   if name in rows or not name.startswith("job_") or self.has_entry_page(folder / name)}
         if folder == self.group and self.keep > 0:
             jobs = sorted({name for name in folders if name.startswith("job_")} | {self.report_name},
                           key=lambda name: (retention_id(Path(name)), name))
@@ -244,7 +301,10 @@ class SparseTree:
                 # S3 has already selected its ID window. Only surviving jobs
                 # should participate in the local time-based retention check.
                 continue
-            self.restore_folder(child)
+            if name in rows:
+                restore_row(local / name, rows[name])
+            else:
+                self.restore_folder(child)
 
     def check_unchanged(self) -> None:
         for folder, before in self.listings.items():

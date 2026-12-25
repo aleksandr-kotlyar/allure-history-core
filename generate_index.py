@@ -868,11 +868,13 @@ def format_duration(duration_ms: object) -> str:
     return f"{seconds}s"
 
 
+SUMMARY_STATUSES = ("failed", "broken", "skipped", "passed", "unknown")
+
+
 def summary_counts(
     statistic: dict[str, object],
 ) -> tuple[int, tuple[SummaryCount, ...]]:
-    status_names = ("failed", "broken", "skipped", "passed", "unknown")
-    counts = {name: integer_value(statistic.get(name)) for name in status_names}
+    counts = {name: integer_value(statistic.get(name)) for name in SUMMARY_STATUSES}
     total = integer_value(statistic.get("total"))
 
     if total == 0:
@@ -1448,6 +1450,10 @@ def navigation_json(folder: Path, latest: Path | None, summaries: dict[Path, Rep
         modified = read_modified_at(latest)
         record["latest"] = {"path": latest.relative_to(folder).as_posix(), "modified_at": modified}
         record["modified_at"] = record["modified_at"] or modified
+    return encode_navigation(record)
+
+
+def encode_navigation(record: dict) -> str:
     # Script data is raw text in HTML. Escape every possible closing tag in JSON.
     return json.dumps(record, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
 

@@ -232,6 +232,176 @@ def test_retained_reports_and_unrelated_files_are_never_mirrored_or_pruned(publi
     assert not any(key.endswith(gui.NAVIGATION_METADATA_FILENAME) for key in client.objects)
 
 
+@pytest.mark.parametrize("count, keep", [(3, 0), (29, 30)])
+def test_repeat_publication_reads_one_index_and_skips_retained_reports(publication, monkeypatch, count, keep):
+    args, client, restored, _ = publication
+    monkeypatch.setenv("REPORTS_TO_KEEP", str(keep))
+    monkeypatch.setenv("GITHUB_RUN_ID", str(count))
+    for number in range(3, count):
+        client.add(f"{ROOT}/job_{number}/index.html", b"report")
+    client.add(f"{ROOT}/job_1/.modified_at", b"2099-01-01T00:00:00Z")
+    client.add(f"{ROOT}/job_1/widgets/summary.json",
+               b'{"statistic":{"failed":2,"passed":5},"time":{"duration":63200}}')
+    legacy = f"{ROOT}/2020-01-02_03-04-05/"
+    client.add(legacy + "index.html", b"dated report")
+    s3.publish_job(args, client)
+    page = f"{ROOT}/index.html"
+    before = embedded(client.objects[page]["body"])["reports"]
+    client.reads.clear()
+    client.listings.clear()
+    heads = []
+    head = client.head_object
+
+    def track_head(**kwargs):
+        heads.append(kwargs["Key"])
+        return head(**kwargs)
+
+    monkeypatch.setattr(client, "head_object", track_head)
+    monkeypatch.setenv("GITHUB_RUN_ID", str(count + 1))
+    args.public_dir = "second/public"
+    s3.publish_job(args, client)
+
+    retained = tuple(f"{ROOT}/{name}/" for name in before)
+    assert client.reads.count(page) == 1
+    assert page not in heads
+    assert not any(key.startswith(retained) for key in client.reads + heads)
+    assert not any(key.startswith(retained) for key, _ in client.listings)
+    assert restored == ["previous trend", "new trend"]
+    html = client.objects[page]["body"]
+    after = embedded(html)["reports"]
+    assert after.pop(f"job_{count + 1}")["statistic"] == {"total": 1, "passed": 1}
+    assert after == before
+    assert b"2 issues" in html and b"7 total" in html and b"1m 03s" in html
+    assert b"../job_1/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
+
+
+@pytest.mark.parametrize("damage", [
+    "legacy", "broken", "version", "boolean-version", "missing-row", "statistic", "status", "duration", "date",
+])
+def test_repeat_publication_repairs_only_uncached_rows(publication, monkeypatch, damage):
+    args, client, _, _ = publication
+    monkeypatch.setenv("REPORTS_TO_KEEP", "0")
+    summary = f"{ROOT}/job_1/widgets/summary.json"
+    client.add(summary, b'{"statistic":{"passed":7}}')
+    s3.publish_job(args, client)
+    page = f"{ROOT}/index.html"
+    record = embedded(client.objects[page]["body"])
+    rows = record["reports"]
+    if damage == "version":
+        record["version"] = 99
+    elif damage == "boolean-version":
+        record["version"] = True
+    elif damage == "missing-row":
+        del rows["job_1"]
+    elif damage == "statistic":
+        rows["job_1"]["statistic"]["passed"] = "broken"
+    elif damage == "status":
+        rows["job_1"]["statistic"] = {"total": 7, "passd": 7}
+    elif damage == "duration":
+        rows["job_1"]["duration"] = {}
+    elif damage == "date":
+        rows["job_1"]["modified_at"] = None
+    content = gui.NAVIGATION_TAG.encode() + json.dumps(record).encode() + b"</script>"
+    if damage == "legacy":
+        content = b"old navigation without JSON"
+    elif damage == "broken":
+        content = gui.NAVIGATION_TAG.encode() + b"{"
+    client.add(page, content)
+    client.reads.clear()
+    args.public_dir = "second/public"
+    monkeypatch.setenv("GITHUB_RUN_ID", "4")
+    s3.publish_job(args, client)
+    assert client.reads.count(summary) == 1
+    full_scan = damage in {"legacy", "broken", "version", "boolean-version"}
+    assert (f"{ROOT}/job_2/widgets/summary.json" in client.reads) == full_scan
+    assert embedded(client.objects[page]["body"])["reports"]["job_1"]["statistic"]["passed"] == 7
+
+
+def test_cached_rows_follow_live_prefixes_retries_and_retention(publication, monkeypatch):
+    args, client, _, _ = publication
+    monkeypatch.setenv("REPORTS_TO_KEEP", "3")
+    client.add(f"{ROOT}/job_2/widgets/summary.json", b'{"statistic":{"failed":7}}')
+    s3.publish_job(args, client)
+    # A removed report, an imported report and an incomplete upload.
+    del client.objects[f"{ROOT}/job_1/index.html"], client.objects[f"{ROOT}/job_1/data/log.txt"]
+    client.add(f"{ROOT}/job_8/index.html", b"imported report")
+    client.add(f"{ROOT}/job_8/widgets/summary.json", b'{"statistic":{"passed":8}}')
+    client.add(f"{ROOT}/job_999/widgets/summary.json", b"{}")
+    for number, expected in ((2, {"job_2", "job_3", "job_8"}), (10, {"job_3", "job_8", "job_10"})):
+        args.public_dir = f"run-{number}/public"
+        monkeypatch.setenv("GITHUB_RUN_ID", str(number))
+        s3.publish_job(args, client)
+        rows = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]
+        assert set(rows) == expected
+        assert rows[f"job_{number}"]["statistic"]["passed"] == 1
+        assert rows["job_8"]["statistic"]["passed"] == 8
+    assert f"{ROOT}/job_2/index.html" not in client.objects
+    assert f"{ROOT}/job_999/widgets/summary.json" in client.objects
+
+
+@pytest.mark.parametrize("failure, after_write", [
+    ("history/history.json", False), ("index.html", False), ("index.html", True),
+])
+def test_interrupted_retry_cannot_leave_a_stale_row(publication, monkeypatch, failure, after_write):
+    args, client, _, _ = publication
+    monkeypatch.setenv("REPORTS_TO_KEEP", "0")
+    summary = f"{ROOT}/job_2/widgets/summary.json"
+    client.add(summary, b'{"statistic":{"total":7,"failed":7}}')
+    s3.publish_job(args, client)
+    args.public_dir = "retry/public"
+    monkeypatch.setenv("GITHUB_RUN_ID", "2")
+    # Fail the final write, after the cached row was invalidated and the snapshot replaced.
+    upload = client.upload_file
+
+    def fail_upload(filename, bucket, key, **kwargs):
+        if key == f"{ROOT}/{failure}":
+            client.fail_key = key
+            client.fail_after_write = after_write
+        upload(filename, bucket, key, **kwargs)
+
+    monkeypatch.setattr(client, "upload_file", fail_upload)
+    with pytest.raises(RuntimeError, match="synthetic"):
+        s3.publish_job(args, client)
+
+    monkeypatch.setattr(client, "upload_file", upload)
+    assert json.loads(client.objects[summary]["body"])["statistic"]["passed"] == 1
+    args.public_dir = "next/public"
+    monkeypatch.setenv("GITHUB_RUN_ID", "4")
+    s3.publish_job(args, client)
+    row = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]["job_2"]
+    assert row["statistic"] == {"total": 1, "passed": 1}
+
+
+def test_cached_row_cannot_authorize_deleting_an_incomplete_prefix(publication, monkeypatch):
+    args, client, _, _ = publication
+    monkeypatch.setenv("REPORTS_TO_KEEP", "3")
+    s3.publish_job(args, client)
+    del client.objects[f"{ROOT}/job_1/index.html"]
+    before = deepcopy(client.objects)
+    args.public_dir = "next/public"
+    monkeypatch.setenv("GITHUB_RUN_ID", "4")
+    with pytest.raises(RuntimeError, match="incomplete"):
+        s3.publish_job(args, client)
+    assert client.objects == before
+
+
+def test_group_index_change_between_listing_and_read_aborts_before_upload(publication, monkeypatch):
+    args, client, _, _ = publication
+    page = f"{ROOT}/index.html"
+    client.add(page, b"old page")
+    get = client.get_object
+
+    def change_index(**kwargs):
+        if kwargs["Key"] == page:
+            client.add(page, b"replaced page")
+        return get(**kwargs)
+
+    monkeypatch.setattr(client, "get_object", change_index)
+    with pytest.raises(RuntimeError, match="navigation changed"):
+        s3.publish_job(args, client)
+    assert all(key.endswith(s3.LOCK_NAME) for _, key in client.writes)
+
+
 def test_cached_neighbour_does_not_require_listing_its_large_archive(publication, monkeypatch):
     args, client, restored, _ = publication
     # A missing neighbour page is created once and then reused.

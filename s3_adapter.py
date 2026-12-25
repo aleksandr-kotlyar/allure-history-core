@@ -514,6 +514,9 @@ def publish_job(args, client) -> None:
         scopes.extend((group / name).as_posix() for name in sorted(tree.expired))
         previous = {scope: inventory(client, bucket, prefix + scope + "/", include_markers=True)
                     for scope in scopes}
+        for name in tree.expired:
+            if gui.INDEX_FILENAME not in previous[(group / name).as_posix()]:
+                raise RuntimeError(f"Refusing to prune incomplete {group / name}; run refresh-gui")
         history_scope = (group / "history").as_posix()
         transfer_files(download, (history_scope + "/" + key for key in previous[history_scope]
                                   if key and not key.endswith("/")))
@@ -544,6 +547,8 @@ def publish_job(args, client) -> None:
         # Publish report assets before its entry page, and prune only after navigation succeeds.
         scope = (group / report_name).as_posix()
         files = {path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*") if path.is_file()}
+        if tree.retry_page is not None:
+            client.put_object(Bucket=bucket, **tree.retry_page, **HTML_HEADERS)
         with protect_snapshot(client, bucket, prefix + scope + "/", previous[scope], files, config):
             transfer_files(upload, (snapshot / key for key in files if key != "index.html"))
             upload(snapshot / "index.html")

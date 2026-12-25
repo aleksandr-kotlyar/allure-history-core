@@ -221,6 +221,14 @@ and reads neighbouring pointers from the start of their pages. Older pages
 can still use `.allure-history-navigation.json`. Without either pointer,
 Core discovers the subtree through folder listings and report metadata.
 
+For the current group, Core matches cached rows against a live listing and
+reads individual reports only for new or invalid rows. The first publication
+without a usable index discovers the reports once. Replacing a snapshot
+invalidates its row before upload so an interrupted retry cannot preserve
+stale statistics. After editing files inside an indexed report outside Core,
+run `refresh-gui` before the next publication. The parent listing cannot
+detect changes inside an existing prefix.
+
 Core migrates a page when it writes that page. It verifies the uploaded HTML
 before deleting a recognised legacy JSON file with its original ETag.
 Existing neighbouring pages are left alone. New pages need no separate JSON.
