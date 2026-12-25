@@ -55,7 +55,10 @@ allure-history smoke \
 
 ## Runtime Contract
 
-`--reports-to-keep` (`REPORTS_TO_KEEP` in CI) must be positive and defaults to 30.
+`--reports-to-keep` (`REPORTS_TO_KEEP` in CI) defaults to 30 snapshots per group.
+Set it to `0` to keep all snapshots, for example when a scheduled job handles
+cleanup. History and indexes still update, and retries can still replace the
+same snapshot. Negative values are rejected.
 
 The `build-report` command expects an existing or empty public storage tree. It:
 
@@ -70,10 +73,10 @@ The `build-report` command expects an existing or empty public storage tree. It:
 The command does not clone, commit, push, or deploy. Those operations remain in
 the provider adapter.
 
-Local and Git-backed publications retain jobs by report time, with numeric job
-ID and folder name as tie-breakers. A late job that would immediately expire
-fails before replacing a snapshot or group history. Incremental S3 publication
-keeps its existing numeric ID window.
+With a positive limit, local and Git-backed publications retain jobs by
+report time, breaking ties by numeric job ID and folder name. A late job
+that would immediately expire fails before replacing a snapshot or group
+history. Incremental S3 publication keeps its existing numeric ID window.
 
 ### Allure CLI version
 
@@ -224,9 +227,10 @@ Uploads use bounded parallel transfers and cover the new snapshot, current group
 history, navigation/time metadata along the updated path, and newly discovered
 navigation pointers. Neighbouring GUI pages are never republished automatically.
 Content types are set for new files. Expired data is removed only after all these
-uploads succeed. Retention must be positive and sorts job IDs numerically (ties
-by folder name). A new ID outside that retention window is rejected before
-generation. Changing `group-path` creates a new group and preserves existing groups.
+uploads succeed. With a positive limit, S3 sorts job IDs numerically (ties by
+folder name) and rejects a new ID outside that window before generation.
+`REPORTS_TO_KEEP=0` disables the window. Changing `group-path` creates a new
+group and preserves existing groups.
 
 Publication requires a **dedicated non-root prefix**, exclusively owned by this
 tree. Do not choose a prefix containing unrelated storage, or use overlapping

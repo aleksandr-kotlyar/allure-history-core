@@ -206,7 +206,7 @@ class SparseTree:
         # is uploaded last and marks completion of a new snapshot.
         folders = {name for name in folders
                    if not name.startswith("job_") or self.has_entry_page(folder / name)}
-        if folder == self.group:
+        if folder == self.group and self.keep > 0:
             jobs = sorted({name for name in folders if name.startswith("job_")} | {self.report_name},
                           key=lambda name: (retention_id(Path(name)), name))
             self.expired = set(jobs[:-self.keep])

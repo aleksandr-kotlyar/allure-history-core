@@ -172,6 +172,24 @@ def test_existing_report_cannot_be_used_as_the_storage_root(publication):
     assert client.objects == before
 
 
+def test_zero_limit_keeps_all_s3_reports_and_updates_history(publication, monkeypatch):
+    args, client, restored, _ = publication
+    args.provider = "gitlab"
+    monkeypatch.setenv("REPORTS_TO_KEEP", "0")
+    for number in range(4, 33):
+        client.add(f"{ROOT}/job_{number}/index.html", b"existing report")
+
+    s3.publish_job(args, client)
+
+    assert restored == ["previous trend"]
+    assert client.objects[f"{ROOT}/history/history.json"]["body"] == b'"new trend"'
+    index = client.objects[f"{ROOT}/index.html"]["body"]
+    for number in range(1, 33):
+        assert f"{ROOT}/job_{number}/index.html" in client.objects
+        assert f"job_{number}/".encode() in index
+    assert client.objects[f"{ROOT}/job_1/data/log.txt"]["body"] == b"old attachment"
+
+
 def test_s3_preserves_its_id_window_even_with_out_of_order_times(publication):
     args, client, _, _ = publication
     client.add(f"{ROOT}/job_2/.modified_at", b"2099-01-01T00:00:00Z")
@@ -221,9 +239,10 @@ def test_cached_neighbour_does_not_require_listing_its_large_archive(publication
     assert b"../job_4/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
 
 
-def test_same_id_retry_removes_only_obsolete_files_in_that_snapshot(publication, monkeypatch):
+@pytest.mark.parametrize("keep", ["0", "2"])
+def test_same_id_retry_removes_only_obsolete_files_in_that_snapshot(publication, monkeypatch, keep):
     args, client, _, _ = publication
-    monkeypatch.setenv("REPORTS_TO_KEEP", "2")
+    monkeypatch.setenv("REPORTS_TO_KEEP", keep)
     client.add(f"{ROOT}/job_3/data/obsolete.txt", b"partial failed upload")
     client.add(f"{ROOT}/job_30/data/keep.txt", b"a newer report")
 

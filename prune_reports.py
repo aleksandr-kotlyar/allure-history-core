@@ -7,8 +7,8 @@ DEFAULT_REPORTS_TO_KEEP = 30
 
 
 def validate_retention(keep: int) -> None:
-    if keep < 1:
-        raise ValueError("--reports-to-keep (REPORTS_TO_KEEP) must be positive")
+    if keep < 0:
+        raise ValueError("--reports-to-keep (REPORTS_TO_KEEP) must be non-negative")
 
 
 def job_id(report_dir):
@@ -31,6 +31,8 @@ def iter_jobs(folder: Path):
 
 
 def check_retention(folder: Path, incoming: Path, keep: int) -> None:
+    if keep == 0:
+        return
     key = retention_key(incoming)
     newer = sum(retention_key(report) > key
                 for report in iter_jobs(folder) if report.name != incoming.name)
@@ -40,6 +42,8 @@ def check_retention(folder: Path, incoming: Path, keep: int) -> None:
 
 def prune_reports(path, keep=DEFAULT_REPORTS_TO_KEEP):
     validate_retention(keep)
+    if keep == 0:
+        return 0
     reports_dir = Path(path)
     if not reports_dir.exists():
         print(f"Reports path does not exist: {reports_dir}")

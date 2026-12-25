@@ -365,7 +365,8 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--build-url", required=True)
     build.add_argument("--build-name", required=True)
     build.add_argument("--modified-at", default="")
-    build.add_argument("--reports-to-keep", type=int, default=DEFAULT_REPORTS_TO_KEEP)
+    build.add_argument("--reports-to-keep", type=int, default=DEFAULT_REPORTS_TO_KEEP,
+                       help="Snapshots per group (default: %(default)s). Use 0 to keep all snapshots.")
     build.add_argument("--skip-index", action="store_true", help="Let the storage adapter update navigation.")
     build.add_argument("--allure-command", default="allure")
     build.add_argument("--public-title", default="allure-history")

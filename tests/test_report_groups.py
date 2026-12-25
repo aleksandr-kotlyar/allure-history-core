@@ -10,14 +10,14 @@ from report_paths import report_group_path
 from tests.test_public_tree_links import find_local_href_targets, target_exists_in_public_tree
 
 
-def build_args(tmp_path, group, report_id):
+def build_args(tmp_path, group, report_id, keep="1"):
     return [
         "build-report", "--results-dir", str(tmp_path / "results"),
         "--public-dir", str(tmp_path / "public"), "--work-dir", str(tmp_path),
         "--group-path", group, "--report-id", report_id,
         "--pages-base-url", "https://reports.test/prefix",
         "--ci-name", "CI", "--ci-type", "ci", "--build-url", "https://ci.test/1",
-        "--build-name", "Run", "--reports-to-keep", "1",
+        "--build-name", "Run", "--reports-to-keep", keep,
         "--output-file", str(tmp_path / "output.json"),
     ]
 
@@ -93,13 +93,34 @@ def test_custom_groups_restore_their_own_history_and_prune_only_their_snapshots(
     assert all(target_exists_in_public_tree(public, target) for _, _, target in references)
 
 
-@pytest.mark.parametrize("keep", ["0", "-1"])
-def test_invalid_retention_does_not_touch_results_or_public(tmp_path, monkeypatch, keep):
+def test_zero_limit_accepts_late_reports_without_moving_latest_back(tmp_path):
+    from tests.test_allure_history import fake_allure
+
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "test-result.json").write_text("{}")
+    group = tmp_path / "public/team"
+    newer = group / "job_102"
+    newer.mkdir(parents=True)
+    (newer / "index.html").write_text("newer")
+    (newer / ".modified_at").write_text("2026-10-12T00:00:00Z")
+
+    assert allure_history.main(build_args(tmp_path, "team", "101", keep="0") + [
+        "--modified-at", "2026-10-11T00:00:00Z",
+        "--allure-command", str(fake_allure(tmp_path)),
+    ]) == 0
+
+    assert (group / "job_101/index.html").is_file()
+    assert (newer / "index.html").read_text() == "newer"
+    assert "../job_102/" in (group / "latest/index.html").read_text()
+
+
+def test_negative_retention_does_not_touch_results_or_public(tmp_path, monkeypatch):
     results = tmp_path / "results"
     results.mkdir()
     (results / "test-result.json").write_text("{}")
     monkeypatch.setattr(allure_history.subprocess, "run", lambda *a, **k: pytest.fail("Allure invoked"))
-    assert allure_history.main(build_args(tmp_path, "team", "1") + ["--reports-to-keep", keep]) == 1
+    assert allure_history.main(build_args(tmp_path, "team", "1", keep="-1")) == 1
     assert not (results / "executor.json").exists()
     assert not (tmp_path / "public").exists()
 
@@ -115,7 +136,8 @@ def test_group_path_rejects_ambiguous_or_reserved_segments(value):
         report_group_path(value, "dev", "main")
 
 
-def test_retry_removes_only_matching_history_before_generation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("keep", ["0", "1"])
+def test_retry_removes_only_matching_history_before_generation(tmp_path, monkeypatch, keep):
     results = tmp_path / "results"
     results.mkdir()
     (results / "test-result.json").write_text("{}")
@@ -146,7 +168,7 @@ def test_retry_removes_only_matching_history_before_generation(tmp_path, monkeyp
         (output / "widgets/summary.json").write_text('{"statistic":{"total":1}}')
 
     monkeypatch.setattr(allure_history.subprocess, "run", generate)
-    assert allure_history.main(build_args(tmp_path, "team", "1")) == 0
+    assert allure_history.main(build_args(tmp_path, "team", "1", keep=keep)) == 0
     assert (group / "job_1/index.html").read_text() == "replacement"
 
 

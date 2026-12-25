@@ -56,9 +56,14 @@ def test_prune_reports_keeps_latest_alias(tmp_path):
     assert "job_20" in remaining
 
 
-def test_standalone_prune_rejects_nonpositive_limits_before_deletion(tmp_path):
+def test_zero_limit_preserves_more_than_the_default_number_of_reports(tmp_path):
+    reports = [create_report(tmp_path, i) for i in range(31)]
+    assert prune_reports(tmp_path, keep=0) == 0
+    assert all(report.is_dir() for report in reports)
+
+
+def test_standalone_prune_rejects_negative_limit_before_deletion(tmp_path):
     report = create_report(tmp_path, 1)
-    for keep in (0, -1):
-        with pytest.raises(ValueError, match="positive"):
-            prune_reports(tmp_path, keep=keep)
-        assert report.is_dir()
+    with pytest.raises(ValueError, match="non-negative"):
+        prune_reports(tmp_path, keep=-1)
+    assert report.is_dir()
