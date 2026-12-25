@@ -353,7 +353,7 @@ def test_cli_uses_standard_endpoint_region_credentials_and_addressing_config(tmp
 
 
 @pytest.mark.parametrize("change", ["delete", "replace"])
-@pytest.mark.parametrize("page", ["latest/index.html", ".allure-history-navigation.json"])
+@pytest.mark.parametrize("page", ["latest/index.html", "index.html"])
 def test_publish_validates_unchanged_navigation_too(tmp_path, store, change, page):
     s3.apply_plan(prepare(tmp_path, store), store)
     store.add("archive/new/job_1/index.html", b"report")
@@ -475,4 +475,59 @@ def test_progress_records_cannot_replace_operation_keys(tmp_path, store):
     before = deepcopy(store.objects)
     with pytest.raises(ValueError, match="Invalid navigation progress"):
         s3.apply_plan(path, store, rollback=True)
+    assert store.objects == before
+
+
+def test_refresh_migrates_legacy_cache_and_rollback_restores_it(tmp_path, store):
+    cache = "archive/.allure-history-navigation.json"
+    store.add(cache, b'{"version":1,"modified_at":"","latest":null}', **s3.navigation_headers(cache))
+    before = deepcopy(store.objects)
+    plan = prepare(tmp_path, store)
+    assert store.objects == before
+    s3.apply_plan(plan, store)
+    assert cache not in store.objects
+    assert b'id="allure-navigation"' in store.objects["archive/index.html"]["body"]
+    s3.apply_plan(plan, store, rollback=True)
+    assert store.objects == before
+
+
+def test_refresh_does_not_migrate_an_unchanged_page(tmp_path, store):
+    s3.apply_plan(prepare(tmp_path, store), store)
+    cache = "archive/.allure-history-navigation.json"
+    store.add(cache, b'{"version":1,"modified_at":"","latest":null}', **s3.navigation_headers(cache))
+    plan = prepare(tmp_path / "second", store)
+    assert not s3.load_plan(plan)["operations"]
+
+
+def test_refresh_preserves_reowned_json_even_if_etag_is_unchanged(tmp_path, store):
+    cache = "archive/.allure-history-navigation.json"
+    body = b'{"version":1,"modified_at":"","latest":null}'
+    store.add(cache, body, **s3.navigation_headers(cache))
+    plan = prepare(tmp_path, store)
+    store.add(cache, body, **s3.navigation_headers(cache), Metadata={"owner": "other"})
+    with pytest.raises(RuntimeError, match="changed"):
+        s3.apply_plan(plan, store)
+    assert ("delete", cache) not in store.writes
+    s3.apply_plan(plan, store, rollback=True)
+    assert store.objects[cache]["Metadata"] == {"owner": "other"}
+
+
+def test_migration_journal_recovers_a_lost_delete_response(tmp_path, store, monkeypatch):
+    cache = "archive/.allure-history-navigation.json"
+    store.add(cache, b'{"version":1,"modified_at":"","latest":null}', **s3.navigation_headers(cache))
+    before = deepcopy(store.objects)
+    plan = prepare(tmp_path, store)
+    assert s3.load_plan(plan)["version"] > 3
+    delete = store.delete_object
+
+    def lose_response(**kwargs):
+        delete(**kwargs)
+        if kwargs["Key"] == cache:
+            raise RuntimeError("lost delete response")
+
+    monkeypatch.setattr(store, "delete_object", lose_response)
+    with pytest.raises(RuntimeError, match="lost delete"):
+        s3.apply_plan(plan, store)
+    assert cache not in store.objects and s3.load_plan(plan)["version"] > 3
+    s3.apply_plan(plan, store, rollback=True)
     assert store.objects == before

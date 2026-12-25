@@ -15,6 +15,7 @@ INDEX_FILENAME = "index.html"
 JOB_PREFIX = "job_"
 MODIFIED_AT_FILENAME = ".modified_at"
 SUMMARY_FILENAME = "widgets/summary.json"
+NAVIGATION_TAG = '<script id="allure-navigation" type="application/json">'
 NAVIGATION_METADATA_FILENAME = ".allure-history-navigation.json"
 HISTORY_DIRNAME = "history"
 LATEST_DIRNAME = "latest"
@@ -713,7 +714,7 @@ class ReportSummary:
     status: str
     counts: tuple[SummaryCount, ...]
     total: int
-    duration: str
+    duration_ms: float | None
 
 
 def configured_list_batch_size(env_name: str, default: int) -> int:
@@ -928,7 +929,7 @@ def read_report_summary(report: Path) -> ReportSummary | None:
         status=summary_status(statistic, total),
         counts=count_parts,
         total=total,
-        duration=format_duration(time.get("duration")),
+        duration_ms=numeric_value(time.get("duration")),
     )
 
 
@@ -1267,10 +1268,6 @@ def branch_entry_cells(folder: Path, entry: Path) -> list[str]:
     ]
 
 
-def include_report_summary(entries: list[Path]) -> bool:
-    return any(is_report_folder(entry) for entry in entries)
-
-
 def is_branch_index(folder: Path) -> bool:
     return any(
         is_report_folder(report)
@@ -1323,10 +1320,8 @@ def summary_compact_html(summary: ReportSummary) -> str:
 
 
 def report_summary_cells(
-    entry: Path, root: Path | None = None, report_base_url: str = "",
+    entry: Path, summary: ReportSummary | None, root: Path | None = None, report_base_url: str = "",
 ) -> list[str]:
-    summary = read_report_summary(entry) if is_report_folder(entry) else None
-
     if summary is None:
         counts = "n/a"
         duration = "n/a"
@@ -1341,7 +1336,7 @@ def report_summary_cells(
             )
         else:
             counts = inner
-        duration = summary.duration
+        duration = format_duration(summary.duration_ms)
 
     return [
         (
@@ -1359,13 +1354,13 @@ def entry_row(
     folder: Path,
     entry: Path,
     latest_report: Path | None,
-    show_report_summary: bool,
+    summaries: dict[Path, ReportSummary | None],
     show_branch_navigation: bool,
     root: Path | None = None,
     report_base_url: str = "",
 ) -> list[str]:
     title = entry_title_html(entry, latest_report == entry, root, report_base_url)
-    summary_cells = report_summary_cells(entry, root, report_base_url) if show_report_summary else []
+    summary_cells = report_summary_cells(entry, summaries.get(entry), root, report_base_url) if summaries else []
     primary_cells = (
         branch_entry_cells(folder, entry)
         if show_branch_navigation
@@ -1439,13 +1434,32 @@ def generator_footer_html() -> str:
     ).format(text=" ".join(parts))
 
 
+def navigation_json(folder: Path, latest: Path | None, summaries: dict[Path, ReportSummary | None]) -> str:
+    reports = {}
+    for entry, summary in summaries.items():
+        if (entry / INDEX_FILENAME).is_file():
+            reports[entry.name] = {
+                "modified_at": read_modified_at(entry),
+                "statistic": {"total": summary.total, **{c.status: c.count for c in summary.counts}} if summary else None,
+                "duration": summary.duration_ms if summary else None,
+            }
+    record = {"version": 1, "modified_at": read_modified_at(folder), "latest": None, "reports": reports}
+    if latest is not None:
+        modified = read_modified_at(latest)
+        record["latest"] = {"path": latest.relative_to(folder).as_posix(), "modified_at": modified}
+        record["modified_at"] = record["modified_at"] or modified
+    # Script data is raw text in HTML. Escape every possible closing tag in JSON.
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+
+
 def build_index_html(
     folder: Path, entries: list[Path], *, root: Path | None = None, report_base_url: str = "",
 ) -> str:
     title = display_path(folder, root)
     desktop_batch_size, mobile_batch_size = configured_list_batch_sizes()
     latest_report = latest_report_for(folder)
-    show_report_summary = include_report_summary(entries)
+    summaries = {entry: read_report_summary(entry) for entry in entries if is_report_folder(entry)}
+    show_report_summary = bool(summaries)
     show_branch_navigation = not show_report_summary and is_branch_index(folder)
     column_count = 4 if show_report_summary else 3 if show_branch_navigation else 2
     table_mode_class = "has-summary" if show_report_summary else "directory-index"
@@ -1471,7 +1485,7 @@ def build_index_html(
                     folder,
                     entry,
                     latest_report,
-                    show_report_summary,
+                    summaries,
                     show_branch_navigation,
                     root,
                     report_base_url,
@@ -1487,6 +1501,7 @@ def build_index_html(
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    {NAVIGATION_TAG}{navigation_json(folder, latest_report, summaries)}</script>
     <title>{escape(title)}</title>
     <script>
 {THEME_INIT_SCRIPT.rstrip()}

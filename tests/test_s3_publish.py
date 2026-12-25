@@ -1,5 +1,6 @@
 import argparse
 from copy import deepcopy
+from io import BytesIO
 import json
 from pathlib import Path
 
@@ -11,11 +12,18 @@ import github_adapter
 import gitlab_adapter
 import generate_index as gui
 import s3_adapter as s3
+from s3_tree import read_inline
 from tests.test_s3_adapter import MemoryS3
 
 
 GROUP = "dev/project/browser name"
 ROOT = f"archive/{GROUP}"
+
+
+def embedded(page):
+    marker = b'<script id="allure-navigation" type="application/json">'
+    assert page.count(marker) == 1
+    return json.loads(page.split(marker)[1].split(b"</script>")[0])
 
 
 class PublishingS3(MemoryS3):
@@ -108,7 +116,8 @@ def test_s3_job_restores_builds_retains_publishes_and_comments_without_git(publi
                 "archive/other/main/index.html", "archive/manual.txt", "outside/keep.bin"):
         assert client.objects[key] == before[key]
         assert ("put", key) not in client.writes
-    assert all(key.endswith(("/history/history.json", "/history/obsolete.json",
+    assert all(key in {"archive/other/index.html", "archive/other/main/index.html"}
+               or key.endswith(("/history/history.json", "/history/obsolete.json",
                              "/widgets/summary.json", "/.modified_at",
                              "/" + gui.NAVIGATION_METADATA_FILENAME)) for key in client.reads)
     recursive = {prefix for prefix, delimiter in client.listings if delimiter is None}
@@ -201,7 +210,8 @@ def test_s3_preserves_its_id_window_even_with_out_of_order_times(publication):
 def test_retained_reports_and_unrelated_files_are_never_mirrored_or_pruned(publication, monkeypatch):
     args, client, _, _ = publication
     monkeypatch.setenv("REPORTS_TO_KEEP", "2")
-    client.add(f"{ROOT}/job_2/widgets/summary.json", b'{"statistic":{"passed":7,"total":7}}')
+    client.add(f"{ROOT}/job_2/widgets/summary.json",
+               b'{"statistic":{"passed":7,"total":7},"time":{"duration":1234}}')
     client.add(f"{ROOT}/manual.json", b"keep group metadata")
     before = deepcopy(client.objects)
 
@@ -213,12 +223,22 @@ def test_retained_reports_and_unrelated_files_are_never_mirrored_or_pruned(publi
         assert key not in client.reads
     assert (f"{ROOT}/job_2/", None) not in client.listings
     assert b"job_2/" in client.objects[f"{ROOT}/index.html"]["body"]
-    assert b".allure-history-navigation.json" not in client.objects[f"{ROOT}/index.html"]["body"]
+    record = embedded(client.objects[f"{ROOT}/index.html"]["body"])
+    assert record["version"] == 1
+    assert record["latest"]["path"] == "job_3"
+    assert record["reports"]["job_2"]["statistic"] == {"passed": 7, "total": 7}
+    assert record["reports"]["job_2"]["duration"] == 1234
+    assert set(record["reports"]) == {"job_2", "job_3"}
+    assert not any(key.endswith(gui.NAVIGATION_METADATA_FILENAME) for key in client.objects)
 
 
 def test_cached_neighbour_does_not_require_listing_its_large_archive(publication, monkeypatch):
     args, client, restored, _ = publication
+    # A missing neighbour page is created once and then reused.
+    del client.objects["archive/other/index.html"]
     s3.publish_job(args, client)
+    assert embedded(client.objects["archive/other/index.html"]["body"])["latest"]["path"] == "main/job_50"
+    client.add("archive/other/" + gui.NAVIGATION_METADATA_FILENAME, b"stale legacy JSON")
     for number in range(10_000):
         client.add(f"archive/other/main/job_50/data/attachments/{number}.txt", b"old attachment")
     client.listings.clear()
@@ -232,7 +252,7 @@ def test_cached_neighbour_does_not_require_listing_its_large_archive(publication
     assert restored == ["previous trend", "new trend"]
     assert not any(prefix.startswith("archive/other/") for prefix, _ in client.listings)
     assert [key for key in client.reads if key.startswith("archive/other/")] == [
-        "archive/other/" + gui.NAVIGATION_METADATA_FILENAME]
+        "archive/other/index.html"]
     assert not any(key.startswith("archive/other/") for _, key in client.writes)
     assert client.objects["archive/other/main/index.html"]["body"] == b"old neighbour group GUI"
     assert b'href="other/"' in client.objects["archive/index.html"]["body"]
@@ -258,6 +278,9 @@ def test_cached_sibling_keeps_its_latest_link_in_the_shared_parent(publication, 
     sibling = "archive/dev/project/other-group"
     client.add(sibling + "/job_99/index.html", b"neighbour report")
     client.add(sibling + "/index.html", b"neighbour GUI")
+    cache = sibling + "/" + gui.NAVIGATION_METADATA_FILENAME
+    client.add(cache, b'{"version":1,"modified_at":"","latest":{"path":"job_99","modified_at":""}}')
+    client.add(sibling + "/latest/index.html", b"redirect")
     s3.publish_job(args, client)
     client.listings.clear()
     monkeypatch.setenv("GITHUB_RUN_ID", "4")
@@ -267,6 +290,8 @@ def test_cached_sibling_keeps_its_latest_link_in_the_shared_parent(publication, 
 
     assert b'href="other-group/latest/"' in client.objects["archive/dev/project/index.html"]["body"]
     assert client.objects[sibling + "/index.html"]["body"] == b"neighbour GUI"
+    assert cache in client.objects and ("delete", cache) not in client.writes
+    assert cache in client.reads
     assert not any(prefix.startswith(sibling + "/") for prefix, _ in client.listings)
 
 
@@ -311,9 +336,14 @@ def test_changed_sources_are_rejected_before_report_upload(publication, monkeypa
     {"version": 99},
     {"version": 1, "latest": {"path": "../../escape", "modified_at": ""}},
 ])
-def test_invalid_cached_paths_or_versions_cannot_modify_reports(publication, metadata):
+@pytest.mark.parametrize("inline", [False, True])
+def test_invalid_cached_paths_or_versions_cannot_modify_reports(publication, metadata, inline):
     args, client, _, _ = publication
-    client.add("archive/other/" + gui.NAVIGATION_METADATA_FILENAME, json.dumps(metadata).encode())
+    data = json.dumps(metadata).encode()
+    if inline:
+        client.add("archive/other/index.html", gui.NAVIGATION_TAG.encode() + data + b"</script>")
+    else:
+        client.add("archive/other/" + gui.NAVIGATION_METADATA_FILENAME, data)
     before = deepcopy(client.objects)
     with pytest.raises(ValueError):
         s3.publish_job(args, client)
@@ -321,12 +351,15 @@ def test_invalid_cached_paths_or_versions_cannot_modify_reports(publication, met
     assert not Path("escape").exists()
 
 
-def test_cache_upload_failure_never_prunes_previous_reports(publication):
+def test_index_upload_failure_never_prunes_previous_reports_or_legacy_json(publication):
     args, client, _, _ = publication
-    client.fail_key = f"{ROOT}/" + gui.NAVIGATION_METADATA_FILENAME
+    cache = f"{ROOT}/" + gui.NAVIGATION_METADATA_FILENAME
+    client.add(cache, b'{"version":1,"modified_at":"","latest":null}', **s3.navigation_headers(cache))
+    client.fail_key = f"{ROOT}/index.html"
     with pytest.raises(RuntimeError, match="interrupted upload"):
         s3.publish_job(args, client)
     assert all(f"{ROOT}/job_{number}/index.html" in client.objects for number in (1, 2))
+    assert cache in client.objects
 
 
 def test_folder_markers_are_not_downloaded_and_expired_report_markers_are_removed(publication):
@@ -353,9 +386,8 @@ def test_global_gui_refresh_is_explicit_and_can_be_rolled_back(publication, monk
                     "--output-dir", "gui-refresh"]) == 0
 
     assert client.objects["archive/other/main/index.html"]["body"] != b"old neighbour group GUI"
-    cache = "archive/other/" + gui.NAVIGATION_METADATA_FILENAME
-    assert json.loads(client.objects[cache]["body"])["latest"]["path"] == "main/job_50"
-    assert client.objects[cache]["ContentType"] == "application/json"
+    assert embedded(client.objects["archive/other/index.html"]["body"])["latest"]["path"] == "main/job_50"
+    assert not any(key.endswith(gui.NAVIGATION_METADATA_FILENAME) for key in client.objects)
     for key, item in before.items():
         if "/job_" in key or "/history/" in key:
             assert client.objects[key] == item
@@ -371,8 +403,8 @@ def test_incomplete_upload_is_hidden_from_navigation_and_retention(publication):
     s3.publish_job(args, client)
     assert b"job_999" not in client.objects[f"{ROOT}/index.html"]["body"]
     assert b"../job_3/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
-    pointer = client.objects["archive/other/" + gui.NAVIGATION_METADATA_FILENAME]
-    assert json.loads(pointer["body"])["latest"]["path"] == "main/job_50"
+    assert b"../job_50/" in client.objects["archive/other/main/latest/index.html"]["body"]
+    assert client.objects["archive/other/index.html"]["body"] == b"old neighbour GUI"
     for group in (ROOT, "archive/other/main"):
         assert f"{group}/job_999/widgets/summary.json" in client.objects
 
@@ -435,3 +467,60 @@ def test_missing_group_page_keeps_existing_latest_alias(publication):
     assert legacy + "/index.html" in client.objects
     assert client.objects[alias]["body"] == b"custom redirect"
     assert ("put", alias) not in client.writes
+
+
+@pytest.mark.parametrize("extra", [{}, {"index_sha256": "a" * 64, "reports": {}}])
+def test_migrate_only_updated_core_indexes(publication, extra):
+    args, client, _, _ = publication
+    cache = f"{ROOT}/" + gui.NAVIGATION_METADATA_FILENAME
+    old = {"version": 1, "modified_at": "", "latest": None}
+    client.add(cache, json.dumps({**old, **extra}).encode(), **s3.navigation_headers(cache))
+    foreign = "archive/dev/" + gui.NAVIGATION_METADATA_FILENAME
+    other = json.dumps({**old, "reports": "keep"}).encode()
+    client.add(foreign, other, **s3.navigation_headers(foreign))
+
+    s3.publish_job(args, client)
+    assert embedded(client.objects[f"{ROOT}/index.html"]["body"])["latest"]["path"] == "job_3"
+    assert cache not in client.objects
+    assert client.writes.index(("put", f"{ROOT}/index.html")) < client.writes.index(("delete", cache))
+    assert client.objects[foreign]["body"] == other
+
+
+@pytest.mark.parametrize("changed", ["page", "cache"])
+def test_migration_protects_legacy_json_if_either_object_changes(publication, monkeypatch, changed):
+    args, client, _, _ = publication
+    page = f"{ROOT}/index.html"
+    cache = f"{ROOT}/" + gui.NAVIGATION_METADATA_FILENAME
+    original = b'{"version":1,"modified_at":"","latest":null}'
+    client.add(cache, original, **s3.navigation_headers(cache))
+    put = client.put_object
+
+    def race(**kwargs):
+        response = put(**kwargs)
+        if kwargs["Key"] == page:
+            client.add(page if changed == "page" else cache, b"concurrent edit")
+        return response
+
+    monkeypatch.setattr(client, "put_object", race)
+    with pytest.raises((RuntimeError, ClientError)):
+        s3.publish_job(args, client)
+    assert client.objects[cache]["body"] == (original if changed == "page" else b"concurrent edit")
+    assert ("delete", cache) not in client.writes
+
+
+def test_inline_data_cannot_close_the_script(tmp_path):
+    report = tmp_path / "job_1"
+    report.mkdir()
+    (report / "index.html").touch()
+    value = "</ScRiPt><script>alert(1)</script>"
+    (report / ".modified_at").write_text(value)
+    page = gui.index_folder(tmp_path).read_bytes()
+    assert value.encode() not in page
+    assert embedded(page)["reports"]["job_1"]["modified_at"] == value
+
+
+def test_cached_navigation_stops_reading_after_the_json_block():
+    data = json.dumps({"version": 1, "reports": {"x": "y" * 1000}}).encode()
+    stream = BytesIO(gui.NAVIGATION_TAG.encode() + data + b"</script>" + b"x" * 100_000)
+    assert read_inline(stream) == data
+    assert stream.tell() < 20_000

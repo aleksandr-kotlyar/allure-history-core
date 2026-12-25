@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import mimetypes
 import os
+import re
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 import subprocess
@@ -20,7 +21,7 @@ from allure_history import http_base_url, index_reports
 import generate_index as gui
 from prune_reports import DEFAULT_REPORTS_TO_KEEP, validate_retention
 from report_paths import path_segment, report_group_path
-from s3_tree import inventory, navigation_metadata, relative_key, SparseTree
+from s3_tree import MAX_NAVIGATION_BYTES, SparseTree, inventory, relative_key
 
 
 LOCK_NAME = ".allure-history-index.lock"
@@ -33,6 +34,46 @@ def navigation_headers(key: str) -> dict:
     if PurePosixPath(key).name == gui.NAVIGATION_METADATA_FILENAME:
         return {"ContentType": "application/json", "CacheControl": "no-cache"}
     return HTML_HEADERS
+
+
+def legacy_navigation(client, bucket, key, item):
+    """Only retire sidecars matching Core's published headers and schema."""
+    if item["Size"] > MAX_NAVIGATION_BYTES:
+        return None
+    data, response = read_object(client, bucket, key)
+    if response["ETag"] != item["ETag"]:
+        raise RuntimeError(f"Navigation changed during migration: {key}")
+    headers = {name: response[name] for name in BACKUP_HEADERS if response.get(name)}
+    if headers != navigation_headers(key):
+        return None
+    try:
+        record = json.loads(data)
+    except ValueError:
+        return None
+    if (not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1
+            or not isinstance(record.get("modified_at"), str) or "latest" not in record):
+        return None
+    extras = record.keys() - {"version", "modified_at", "latest"}
+    if extras:
+        if (extras - {"reports", "index_sha256"}
+                or not re.fullmatch("[0-9a-f]{64}", str(record.get("index_sha256")))):
+            return None
+        rows = record.get("reports", {})
+        if not isinstance(rows, dict) or not all(
+                isinstance(row, dict) and row.keys() == {"modified_at", "statistic", "duration"}
+                and isinstance(row["modified_at"], str) for row in rows.values()):
+            return None
+    latest = record["latest"]
+    if latest is not None and (not isinstance(latest, dict) or latest.keys() != {"path", "modified_at"}
+                               or not all(isinstance(value, str) for value in latest.values())):
+        return None
+    return data, response
+
+
+def verify_index(client, bucket, key, page):
+    data, _ = read_object(client, bucket, key)
+    if data != page.read_bytes() or gui.NAVIGATION_TAG.encode() not in data:
+        raise RuntimeError(f"Cannot verify updated navigation: {key}")
 
 
 def storage_location(uri: str) -> tuple[str, str]:
@@ -161,12 +202,17 @@ def prepare(args, client) -> Path:
         if intro is None:
             os.environ.pop(gui.SHOW_INTRO_ENV, None)
 
-    for folder in gui.iter_index_folders(output / "source"):
-        relative = folder.relative_to(output / "source") / gui.NAVIGATION_METADATA_FILENAME
-        (output / "public" / relative).write_bytes(navigation_metadata(folder))
     navigation = sorted(path.relative_to(output / "public").as_posix()
                         for path in (output / "public").rglob("*") if path.is_file())
-    operations = []
+
+    def backup(key, body, response):
+        destination = output / "backup" / key
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(body)
+        headers = {name: response[name] for name in BACKUP_HEADERS if name in response}
+        return {"etag": response["ETag"], "sha256": sha256(body).hexdigest(), "headers": headers}
+
+    operations, deletions = [], []
     for key in navigation:
         data = (output / "public" / key).read_bytes()
         previous = None
@@ -174,22 +220,26 @@ def prepare(args, client) -> Path:
             body, response = read_object(client, bucket, prefix + key)
             if response["ETag"] != objects[key]["ETag"]:
                 raise RuntimeError("Navigation changed while preparing; create a new plan")
-            headers = {name: response[name] for name in BACKUP_HEADERS if name in response}
-            if body == data and all(headers.get(k) == v for k, v in navigation_headers(key).items()):
+            if body == data and all(response.get(k) == v for k, v in navigation_headers(key).items()):
                 continue
-            backup = output / "backup" / key
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            backup.write_bytes(body)
-            previous = {"etag": response["ETag"], "sha256": sha256(body).hexdigest(), "headers": headers}
+            previous = backup(key, body, response)
         operations.append({"key": key, "action": "replace" if previous else "create",
                            "sha256": sha256(data).hexdigest(), "previous": previous})
-    plan = {"version": 2, "s3_uri": args.s3_uri, "public_url": args.public_url,
+        folder = PurePosixPath(key).parent
+        legacy = str(folder / gui.NAVIGATION_METADATA_FILENAME)
+        if folder.name != gui.LATEST_DIRNAME and legacy in objects:
+            old = legacy_navigation(client, bucket, prefix + legacy, objects[legacy])
+            if old:
+                deletions.append({"key": legacy, "action": "delete", "sha256": None,
+                                  "previous": backup(legacy, *old)})
+    # Older publishers must reject plans with deletions before writing any HTML.
+    plan = {"version": 4 if deletions else 2, "s3_uri": args.s3_uri, "public_url": args.public_url,
             "reports": reports, "navigation": navigation,
             "source_fingerprint": fingerprint(objects), "state": "prepared",
-            "operations": operations}
+            "operations": operations + deletions}
     path = output / "plan.json"
     save_plan(path, plan)
-    print(f"Prepared {len(operations)} navigation change(s): {path}")
+    print(f"Prepared {len(plan['operations'])} navigation change(s): {path}")
     return path
 
 
@@ -218,9 +268,9 @@ def replay_progress(path: Path, plan: dict) -> None:
 
 @contextmanager
 def track_progress(path: Path, plan: dict):
-    previous = progress_path(path, plan) if plan["version"] == 3 else None
+    previous = progress_path(path, plan) if plan["version"] in (3, 5) else None
     # Older readers must reject an incomplete checkpoint instead of skipping its journal.
-    plan["version"] = 3
+    plan["version"] = 5 if plan["version"] >= 4 else 3
     plan["progress_id"] = uuid4().hex
     journal = progress_path(path, plan)
     with journal.open("xb") as stream:
@@ -236,7 +286,7 @@ def track_progress(path: Path, plan: dict):
 
         yield record
 
-    plan["version"] = 2
+    plan["version"] = 4 if plan["version"] == 5 else 2
     del plan["progress_id"]
     save_plan(path, plan)
     journal.unlink()
@@ -244,10 +294,11 @@ def track_progress(path: Path, plan: dict):
 
 def load_plan(path: Path) -> dict:
     plan = json.loads(path.read_text(encoding="utf-8"))
-    if plan.get("version") not in (1, 2, 3):
+    if plan.get("version") not in (1, 2, 3, 4, 5):
         raise ValueError("Unsupported plan version")
     storage_location(plan["s3_uri"])
     reports = set(plan["reports"])
+    pages = set()
     for entry in plan["operations"]:
         key = relative_key(entry["key"])
         parts = PurePosixPath(key).parts
@@ -255,13 +306,19 @@ def load_plan(path: Path) -> dict:
                 or any(p in {"history", ".history"} for p in parts)
                 or any(parent.as_posix() in reports for parent in PurePosixPath(key).parents)):
             raise ValueError(f"Plan would modify a report or history: {key}")
+        if entry["action"] == "delete":
+            if (plan["version"] < 4 or parts[-1] != gui.NAVIGATION_METADATA_FILENAME
+                    or not entry.get("previous") or PurePosixPath(key).parent not in pages):
+                raise ValueError(f"Invalid legacy navigation deletion: {key}")
+        elif parts[-1] == gui.INDEX_FILENAME and PurePosixPath(key).parent.name != gui.LATEST_DIRNAME:
+            pages.add(PurePosixPath(key).parent)
         for directory, expected in (("public", entry["sha256"]),
                                     ("backup", (entry.get("previous") or {}).get("sha256"))):
             if expected is not None:
                 file = (path.parent / directory / key).resolve()
                 if not file.is_relative_to(path.parent.resolve()) or sha256(file.read_bytes()).hexdigest() != expected:
                     raise ValueError(f"Plan file changed: {directory}/{key}")
-    if plan["version"] == 3:
+    if plan["version"] in (3, 5):
         if plan["state"] not in ("publishing", "rolling-back") or "progress_id" not in plan:
             raise ValueError("Missing or invalid progress checkpoint")
         replay_progress(path, plan)
@@ -277,6 +334,9 @@ def rollback_targets(plan: dict, client, bucket: str, prefix: str, objects: dict
         previous = entry["previous"]
         current = objects.get(key)
         if current is None:
+            if entry["action"] == "delete":
+                targets[key] = "*"
+                continue
             if previous is None:
                 targets[key] = None
                 continue
@@ -338,12 +398,20 @@ def apply_plan(path: Path, client, *, rollback: bool = False) -> None:
                         record(index, "rolled_back", True)
                         continue
                     if entry["previous"]:
+                        condition = {"IfNoneMatch": "*"} if targets[key] == "*" else {"IfMatch": targets[key]}
                         client.put_object(Bucket=bucket, Key=prefix + key,
                                           Body=(path.parent / "backup" / key).read_bytes(),
-                                          IfMatch=targets[key], **entry["previous"]["headers"])
+                                          **condition, **entry["previous"]["headers"])
                     else:
                         client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=targets[key])
                     record(index, "rolled_back", True)
+                elif entry["action"] == "delete":
+                    page = str(PurePosixPath(key).with_name(gui.INDEX_FILENAME))
+                    if not legacy_navigation(client, bucket, prefix + key, objects[key]):
+                        raise RuntimeError(f"Legacy navigation changed: {key}")
+                    verify_index(client, bucket, prefix + page, path.parent / "public" / page)
+                    record(index, "attempted", True)
+                    client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=entry["previous"]["etag"])
                 else:
                     record(index, "attempted", True)
                     condition = {"IfMatch": entry["previous"]["etag"]} if entry["previous"] else {"IfNoneMatch": "*"}
@@ -436,8 +504,6 @@ def publish_job(args, client) -> None:
             headers["ContentEncoding"] = encoding
         if path.suffix == ".html":
             headers.update(HTML_HEADERS)
-        elif path.name == gui.NAVIGATION_METADATA_FILENAME:
-            headers.update(navigation_headers(key))
         client.upload_file(str(path), bucket, prefix + key, ExtraArgs=headers, Config=config)
 
     with publish_lock(client, bucket, prefix):
@@ -461,7 +527,6 @@ def publish_job(args, client) -> None:
             for folder in sorted(tree.force, key=lambda value: len(value.parts), reverse=True):
                 gui.index_folder(public / folder, root=public)
             missing = tree.missing_navigation()
-            metadata = tree.write_metadata()
         finally:
             gui.PUBLIC_TITLE = previous_title
             if previous_intro is None:
@@ -499,7 +564,16 @@ def publish_job(args, client) -> None:
 
         transfer_files(create_page, missing)
         transfer_files(upload, sorted(navigation))
-        transfer_files(upload, metadata)
+        for path in [*missing, *navigation]:
+            if path.name != gui.INDEX_FILENAME or path.parent.name == gui.LATEST_DIRNAME:
+                continue
+            folder = path.parent.relative_to(public)
+            item = tree.listings[folder][0].get(gui.NAVIGATION_METADATA_FILENAME)
+            if item:
+                key = tree.key(folder, gui.NAVIGATION_METADATA_FILENAME)
+                if legacy_navigation(client, bucket, key, item):
+                    verify_index(client, bucket, tree.key(folder, gui.INDEX_FILENAME), path)
+                    client.delete_object(Bucket=bucket, Key=key, IfMatch=item["ETag"])
 
         def delete(item):
             key, etag = item

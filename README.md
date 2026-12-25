@@ -209,23 +209,24 @@ the actual report URL from Core output, so `CI_PAGES_URL` is not required here.
 
 The default workspace is `allure-s3/public`; it must be empty before publication.
 It contains the new report, current history and a sparse navigation tree, rather
-than a complete copy suitable for deployment elsewhere. Existing report HTML and
-attachments stay in S3. Listings use `Delimiter=/`; recursive object listings are
-limited to the current history, the snapshot being retried and expired snapshots.
-Only those explicit scopes can have obsolete objects deleted, including folder
-markers. Retained reports and unrelated files are preserved.
+than a complete copy suitable for deployment elsewhere. Listings use
+`Delimiter=/`. Recursive object listings are limited to the current history,
+the snapshot being retried and expired snapshots. Retained reports and
+unrelated files are preserved.
 
-Each navigation folder has a small `.allure-history-navigation.json` file with
-its latest report path and time. Publications list the current group and its
-ancestors live, and read these pointers for neighbouring subtrees. A legacy
-subtree without pointers is discovered once through folder listings and report
-summaries/time metadata; its GUI is left untouched and subsequent jobs reuse the
-pointers. An initial run against a large legacy archive therefore reads its
-navigation metadata, but never its report bodies or attachments.
+Each navigation `index.html` embeds a non-executable JSON block
+(`script#allure-navigation`) with the latest report, modification time and
+direct report rows. The publisher lists the current group and its ancestors
+and reads neighbouring pointers from the start of their pages. Older pages
+can still use `.allure-history-navigation.json`. Without either pointer,
+Core discovers the subtree through folder listings and report metadata.
 
-Uploads use bounded parallel transfers and cover the new snapshot, current group
-history, navigation/time metadata along the updated path, and newly discovered
-navigation pointers. Neighbouring GUI pages are never republished automatically.
+Core migrates a page when it writes that page. It verifies the uploaded HTML
+before deleting a recognised legacy JSON file with its original ETag.
+Existing neighbouring pages are left alone. New pages need no separate JSON.
+
+Uploads use bounded parallel transfers for the new snapshot, group history,
+navigation along the updated path and any missing link destinations.
 Content types are set for new files. Expired data is removed only after all these
 uploads succeed. With a positive limit, S3 sorts job IDs numerically (ties by
 folder name) and rejects a new ID outside that window before generation.
@@ -279,7 +280,7 @@ The `allure-history-s3` adapter handles S3 I/O; the index generator stays local.
 It uses boto3's normal AWS credential/configuration chain, including profiles,
 workload identity and `AWS_ENDPOINT_URL_S3` for compatible endpoints.
 
-Prepare a preview, an exact create/replace plan, and backups without writing S3:
+Prepare a preview, a navigation change plan and backups without writing to S3.
 
 ```bash
 ALLURE_HISTORY_SHOW_FOOTER=false allure-history-s3 index \
@@ -336,19 +337,19 @@ allure-history-s3 publish --plan allure-navigation/plan.json
 allure-history-s3 rollback --plan allure-navigation/plan.json
 ```
 
-Publication validates all listed keys and ETags, including unchanged indexes and
-cached pointers, then uses conditional writes for only the planned HTML and
-latest-report pointers. During publication and rollback, keep the progress file
-(`plan.*.jsonl`) alongside `plan.json`. An interrupted run uses a version 3 plan.
-Use the same tool version for rollback so it can read the journal. A successful
-run saves the final state in a version 2 plan and removes the progress file. A shared
+Publication validates all listed keys and ETags, then conditionally writes
+the planned pages and removes verified legacy JSON files. Keep the progress
+file (`plan.*.jsonl`) alongside `plan.json` until the command finishes.
+Ordinary plans use version 2 (3 during an interrupted run). Plans that retire
+legacy JSON use version 4 (5 during an interrupted run) so older tools reject
+them before making changes. Use the same tool version for rollback. A shared
 prefix lock serialises publishers, including different CI jobs/projects using that scope.
 Changed sources require a new preview; conflicts are never overwritten blindly.
 New HTML uses `text/html; charset=utf-8` and `Cache-Control: no-cache`.
 
 Before rollback, stop automatic GUI publication and download the complete
 artifact from the publishing job, including partial failures. Rollback restores
-previous HTML and saved HTTP metadata, and deletes only newly created objects
+previous HTML, legacy JSON and their HTTP metadata. It deletes only new objects
 from that plan. It refuses to overwrite navigation changed by another publisher.
 It can recover a partial upload or a lost upload response. Git revert alone does
 not restore S3 objects. No `sync --delete` is used.

@@ -56,14 +56,27 @@ def listing_version(listing: tuple[dict, set[str]]) -> tuple:
     return sorted((key, item["ETag"]) for key, item in files.items()), sorted(folders)
 
 
-def navigation_metadata(folder: Path) -> bytes:
-    latest = gui.latest_report_for(folder)
-    record = {"version": 1, "modified_at": gui.read_modified_at(folder), "latest": None}
-    if latest is not None:
-        modified = gui.read_modified_at(latest)
-        record["latest"] = {"path": latest.relative_to(folder).as_posix(), "modified_at": modified}
-        record["modified_at"] = record["modified_at"] or modified
-    return (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+MAX_NAVIGATION_BYTES = 32_000_000
+
+
+def read_inline(stream) -> bytes | None:
+    # The marker precedes all variable content. Stop before buffering a large table.
+    _, marker, start = stream.read(512).partition(gui.NAVIGATION_TAG.encode())
+    if not marker:
+        return None
+    data = bytearray(start)
+    closing = b"</script>"
+    end = data.find(closing)
+    while end < 0:
+        if len(data) > MAX_NAVIGATION_BYTES + len(closing):
+            raise ValueError("Oversized embedded navigation metadata")
+        chunk = stream.read(8192)
+        if not chunk:
+            raise ValueError("Incomplete embedded navigation metadata")
+        offset = len(data) - len(closing) + 1
+        data.extend(chunk)
+        end = data.find(closing, max(0, offset))
+    return bytes(data[:end])
 
 
 class SparseTree:
@@ -71,7 +84,7 @@ class SparseTree:
 
     Updated groups and their ancestors are always listed live. Other subtrees
     need only their cached latest-report pointer. Legacy subtrees are discovered
-    once with delimiter listings, without reading report HTML or attachments.
+    with delimiter listings until their own navigation is updated.
     """
 
     def __init__(self, client, bucket: str, prefix: str, public: Path, group: Path,
@@ -89,20 +102,22 @@ class SparseTree:
         relative = (folder / name).as_posix()
         return self.prefix + (relative if relative != "." else "")
 
-    def read_metadata(self, key: str, limit: int = 2_000_000) -> bytes | None:
+    def read_metadata(self, key: str, limit: int = 2_000_000, *, inline: bool = False) -> bytes | None:
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=key)
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
                 return None
             raise
+        self.metadata_etags[key] = response["ETag"]
         try:
+            if inline:
+                return read_inline(response["Body"])
             data = response["Body"].read(limit + 1)
         finally:
             response["Body"].close()
         if len(data) > limit:
             raise ValueError(f"S3 navigation metadata is too large: {key}")
-        self.metadata_etags[key] = response["ETag"]
         return data
 
     def has_entry_page(self, folder: Path) -> bool:
@@ -117,18 +132,29 @@ class SparseTree:
         return True
 
     def restore_cached(self, folder: Path) -> bool:
-        data = self.read_metadata(self.key(folder, gui.NAVIGATION_METADATA_FILENAME))
-        if data is None:
+        if folder.name.startswith(gui.JOB_PREFIX) or gui.report_datetime(folder) is not None:
             return False
-        record = json.loads(data)
+        key = self.key(folder, gui.INDEX_FILENAME)
+        try:
+            data = self.read_metadata(key, inline=True)
+            if key not in self.metadata_etags:
+                return False
+            if data is not None:
+                record = json.loads(data)
+        except ValueError:
+            # Discover a damaged or oversized page live. Its legacy pointer may be stale.
+            return False
+        if data is None:
+            data = self.read_metadata(self.key(folder, gui.NAVIGATION_METADATA_FILENAME), MAX_NAVIGATION_BYTES)
+            if data is None:
+                return False
+            record = json.loads(data)
         if not isinstance(record, dict) or record.get("version") != 1:
             raise ValueError(f"Unsupported S3 navigation metadata: {folder}")
         local = self.public / folder
         modified = record.get("modified_at", "")
         if not isinstance(modified, str):
             raise ValueError(f"Invalid modification time in S3 navigation metadata: {folder}")
-        if not self.has_entry_page(folder):
-            return False
         latest = record.get("latest")
         if latest is not None:
             if (not isinstance(latest, dict) or not isinstance(latest.get("path"), str)
@@ -227,12 +253,3 @@ class SparseTree:
                 raise RuntimeError("S3 navigation changed during generation; refusing to publish")
         for key, etag in self.metadata_etags.items():
             self.client.head_object(Bucket=self.bucket, Key=key, IfMatch=etag)
-
-    def write_metadata(self) -> list[Path]:
-        paths = []
-        for folder in sorted(self.cache_folders):
-            local = self.public / folder
-            destination = local / gui.NAVIGATION_METADATA_FILENAME
-            destination.write_bytes(navigation_metadata(local))
-            paths.append(destination)
-        return paths
