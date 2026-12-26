@@ -1043,14 +1043,9 @@ def report_name(entry: Path) -> bool:
     return entry.name.startswith(JOB_PREFIX) or report_datetime(entry) is not None
 
 
-def has_nested_index(folder: Path) -> bool:
-    return any(child.is_dir() and (report_name(child) or (child / INDEX_FILENAME).is_file())
-               for child in folder.iterdir() if not child.is_symlink())
-
-
 def incomplete_report(entry: Path) -> bool:
     return (entry.is_dir() and (report_name(entry) or (entry / SUMMARY_FILENAME).is_file())
-            and not (entry / INDEX_FILENAME).is_file() and not has_nested_index(entry))
+            and not (entry / INDEX_FILENAME).is_file())
 
 
 def iter_entries(folder: Path) -> list[Path]:
@@ -1062,13 +1057,7 @@ def is_report_folder(folder: Path) -> bool:
     page = folder / INDEX_FILENAME
     if not page.is_file() or page.is_symlink():
         return False
-    # A legacy namespace may itself have a timestamp as its name.
-    if (folder / "widgets").is_dir() or (folder / "data").is_dir():
-        return True
-    if not report_name(folder) or has_nested_index(folder):
-        return False
-    with page.open("rb") as stream:
-        return NAVIGATION_TAG.encode() not in stream.read(512)
+    return report_name(folder) or (folder / "widgets").is_dir() or (folder / "data").is_dir()
 
 
 EMPTY_LATEST = b'<!doctype html><meta charset="utf-8"><title>Allure History</title><p>No reports yet.</p>'
@@ -1149,7 +1138,7 @@ def generate_latest_alias(
 def iter_report_folders(folder: Path) -> list[Path]:
     reports: list[Path] = []
 
-    if not folder.is_dir():
+    if not folder.is_dir() or incomplete_report(folder):
         return reports
 
     if is_report_folder(folder):

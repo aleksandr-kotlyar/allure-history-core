@@ -139,9 +139,10 @@ def test_symlinked_directories_are_not_followed(tmp_path):
     assert not list(outside.iterdir())
 
 
-def test_source_root_cannot_be_a_report(tmp_path):
+@pytest.mark.parametrize("complete", [True, False])
+def test_source_root_cannot_be_a_report(tmp_path, complete):
     root = tmp_path / "2026-10-26_09-00-00"
-    report(root)
+    report(root if complete else root / "job_5")
     assert allure_history.main(["index", "--public-dir", str(root),
                                "--output-dir", str(tmp_path / "out"),
                                "--report-base-url", "https://reports.test"]) == 1

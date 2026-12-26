@@ -131,20 +131,22 @@ def test_mixed_report_order_is_independent_of_runner_timezone(tmp_path, monkeypa
         time.tzset()
 
 
-@pytest.mark.parametrize("name", ["job_9", "run-blue"])
-def test_legacy_timestamp_namespace_is_not_a_snapshot(tmp_path, name):
+@pytest.mark.parametrize("name", ["job_named", "2025-01-02_00-00-00", "2025-01-02_00-00-00-abcdef"])
+def test_report_with_nested_index_is_pruned_as_one_snapshot(tmp_path, name):
     import generate_index as gui
 
-    nested = tmp_path / "2025-01-02_00-00-00-abcdef"
-    nested.mkdir()
-    child = create_report(nested, 9).rename(nested / name)
-    (child / "widgets").mkdir()
-    (child / "widgets/summary.json").write_text("{}")
-    (nested / "index.html").write_text("legacy navigation")
-    create_report(tmp_path, 22)
-    assert prune_reports(tmp_path, 1) == 0
-    assert (child / "index.html").is_file()
-    assert nested in gui.iter_index_folders(tmp_path)
+    report = tmp_path / name
+    report.mkdir()
+    create_report(report, 9)
+    (report / "index.html").write_text(gui.NAVIGATION_TAG + "{}</script>")
+    (report / ".modified_at").write_text("2025-01-02T00:00:00Z")
+    current = create_report(tmp_path, 22)
+
+    assert gui.iter_index_folders(tmp_path) == [tmp_path]
+    assert set(gui.iter_report_folders(tmp_path)) == {report, current}
+    assert prune_reports(tmp_path, 1) == 1
+    assert not report.exists()
+    assert current.exists()
 
 
 def test_partial_dated_snapshot_does_not_get_an_index_or_latest_link(tmp_path):
@@ -152,19 +154,10 @@ def test_partial_dated_snapshot_does_not_get_an_index_or_latest_link(tmp_path):
 
     partial = tmp_path / "2027-01-01_00-00-00"
     partial.mkdir()
-    (partial / "app.js").touch()
+    create_report(partial, 9)
+    assert gui.latest_report_for(tmp_path) is None
     create_report(tmp_path, 1)
     gui.index_tree(tmp_path)
     assert not (partial / "index.html").exists()
     assert "job_1/" in (tmp_path / "latest/index.html").read_text()
     assert partial.name not in (tmp_path / "index.html").read_text()
-
-
-def test_incomplete_nested_job_protects_the_legacy_directory(tmp_path):
-    parent = tmp_path / "2025-01-02_00-00-00-abcd"
-    (parent / "job_3").mkdir(parents=True)
-    (parent / "index.html").write_text("legacy navigation")
-    (parent / "job_3/app.js").write_text("upload")
-    create_report(tmp_path, 22)
-    assert prune_reports(tmp_path, 1) == 0
-    assert (parent / "job_3/app.js").read_text() == "upload"

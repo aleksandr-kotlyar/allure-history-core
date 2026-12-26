@@ -170,8 +170,6 @@ class SparseTree:
         return True
 
     def restore_cached(self, folder: Path) -> bool:
-        if folder.name.startswith(gui.JOB_PREFIX) or gui.report_datetime(folder) is not None:
-            return False
         key = self.key(folder, gui.INDEX_FILENAME)
         try:
             data = self.read_metadata(key, inline=True)
@@ -243,8 +241,7 @@ class SparseTree:
         self.listings[folder] = listing
         files, folders = listing
         scope = Path(self.prefix.rstrip("/")) if folder == Path() else folder
-        is_report = ((gui.report_name(scope) and not any(gui.report_name(Path(p)) for p in folders))
-                     or (gui.INDEX_FILENAME in files and bool(folders & {"widgets", "data"})))
+        is_report = gui.report_name(scope) or (gui.INDEX_FILENAME in files and bool(folders & {"widgets", "data"}))
         if is_report and folder in self.force:
             raise ValueError("--s3-uri and report group must select a navigation root, not an Allure report")
         return files, folders, is_report
@@ -338,20 +335,19 @@ class SparseTree:
             if row is not None or not name.startswith("job_"):
                 continue
             folder = self.group / name
-            files, _, is_report = self.list_folder(folder)
+            files, _, _ = self.list_folder(folder)
             # For retained jobs the listing now guards both entry and timestamp.
             entry = self.key(folder, gui.INDEX_FILENAME)
             if self.metadata_etags.pop(entry) != files.get(gui.INDEX_FILENAME, {}).get("ETag"):
                 raise RuntimeError(f"S3 report changed during selection: {entry}")
             if files.get(gui.MODIFIED_AT_FILENAME, {}).get("Size", 0) > MAX_TIMESTAMP_BYTES:
                 raise ValueError(f"S3 navigation metadata is too large: {folder}")
-            if is_report:
-                key = self.key(folder, gui.SUMMARY_FILENAME)
-                summary = head_if_present(self.client, self.bucket, key)
-                if summary:
-                    if summary.get("ContentLength", summary.get("Size", 0)) > MAX_SUMMARY_BYTES:
-                        raise ValueError(f"S3 navigation metadata is too large: {key}")
-                    self.metadata_etags[key] = summary["ETag"]
+            key = self.key(folder, gui.SUMMARY_FILENAME)
+            summary = head_if_present(self.client, self.bucket, key)
+            if summary:
+                if summary.get("ContentLength", summary.get("Size", 0)) > MAX_SUMMARY_BYTES:
+                    raise ValueError(f"S3 navigation metadata is too large: {key}")
+                self.metadata_etags[key] = summary["ETag"]
         return False
 
     def check_index(self, folder: Path, before: dict, current: dict) -> None:
@@ -389,8 +385,7 @@ class SparseTree:
     def restore_folder(self, folder: Path) -> None:
         local = self.public / folder
         local.mkdir(parents=True, exist_ok=True)
-        if (folder not in self.force and gui.job_id(folder) is None
-                and not gui.report_datetime(folder) and self.restore_cached(folder)):
+        if folder not in self.force and not gui.report_name(folder) and self.restore_cached(folder):
             return
         files, _, is_report = self.list_folder(folder)
         if is_report:

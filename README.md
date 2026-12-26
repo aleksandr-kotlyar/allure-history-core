@@ -133,10 +133,11 @@ old reports. Core's JSON output includes `group_path`, `snapshot_dir`, and the
 actual `report_url`; executor links and adapter comments use the same path.
 
 Paths must be relative, with no empty, `.` or `..` segments, backslashes, or
-control characters. Report/service names are reserved as group segments:
-`job_*`, timestamp-shaped `YYYY-MM-DD_HH-MM-SS`, `history`, `.history`, `latest`,
-`widgets`, `data`, `index.html`, and `.modified_at`. A group cannot pass through
-an existing report, file, or symlink.
+control characters. Core reserves `job_*` and `YYYY-MM-DD_HH-MM-SS` (optionally
+followed by `-<hex SHA>`) for reports. Everything below such a directory belongs
+to that report, including nested `index.html` files. Group paths also exclude
+`history`, `.history`, `latest`, `widgets`, `data`, `index.html`, and `.modified_at`.
+A group cannot pass through an existing report, file, or symlink.
 
 The CI adapters accept `ALLURE_HISTORY_GROUP_PATH`. Their GitLab component,
 GitHub action, and reusable workflow expose it as `group-path`. Use CI variables
@@ -169,11 +170,12 @@ links stay relative to the preview; report links point to their original public
 URLs. The source tree is never changed, no Allure CLI is invoked, and retention
 does not run. The output must be empty and outside the source tree.
 
-The explicit root can have any name. Groups can be nested to any depth, including
-`{environment}/{project}/{namespace}/{YYYY-MM-DD_HH-MM-SS}/`. Both `history/` and
-`.history/` are hidden. Reports are recognised by `job_NNN`, timestamp names,
-`widgets/summary.json`, or an index with `widgets/` or `data/`. Indexing stops at
-the report boundary even if summary JSON is missing or malformed. Symbolic links
+Choose a navigation directory as the root. Groups can be nested to any depth,
+as in `{environment}/{project}/{namespace}/{YYYY-MM-DD_HH-MM-SS}/`. Both
+`history/` and `.history/` are hidden. Core skips `job_*` and timestamped reports
+until their own `index.html` exists. It also recognises imported reports with
+an `index.html` and a `widgets/` or `data/` directory. Indexing stops at the
+report boundary even if summary JSON is missing or malformed. Symbolic links
 are not followed. `build-report` keeps its default layout unless `--group-path`
 is supplied; retention is scoped to the selected group.
 

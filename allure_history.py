@@ -338,7 +338,7 @@ def index_reports(args: argparse.Namespace) -> int:
     source = Path(args.public_dir).resolve()
     output = Path(args.output_dir).resolve()
     base_url = http_base_url(args.report_base_url)
-    if not source.is_dir() or generate_index.is_report_folder(source):
+    if not source.is_dir() or generate_index.report_name(source) or generate_index.is_report_folder(source):
         raise ValueError("--public-dir must be a navigation root, not an Allure report")
     if output.is_relative_to(source) or source.is_relative_to(output):
         raise ValueError("--output-dir must be separate from the source tree")

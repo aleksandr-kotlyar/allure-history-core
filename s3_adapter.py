@@ -95,15 +95,6 @@ def storage_location(uri: str) -> tuple[str, str]:
     return parsed.netloc, prefix + "/" if prefix else ""
 
 
-def validate_navigation_root(prefix: str, objects: dict) -> None:
-    scope_name = Path(prefix.rstrip("/")).name
-    if "index.html" in objects and (
-            gui.job_id(Path(scope_name)) is not None
-            or gui.report_datetime(Path(scope_name)) is not None
-            or any(key.startswith(("widgets/", "data/")) for key in objects)):
-        raise ValueError("--s3-uri must select a navigation root, not an Allure report")
-
-
 def fingerprint(objects: dict) -> str:
     values = sorted((key, item["ETag"]) for key, item in objects.items())
     return sha256(json.dumps(values).encode()).hexdigest()
@@ -120,14 +111,11 @@ def read_object(client, bucket: str, key: str) -> tuple[bytes, dict]:
 def materialize(client, bucket: str, prefix: str, objects: dict, source: Path) -> list[str]:
     """Fetch metadata only; report index bodies and attachments stay in S3."""
     markers = set()
-    namespaces = set()
     for key in objects:
         parts = PurePosixPath(key).parts
-        if parts[-1] == gui.INDEX_FILENAME and len(parts) > 1 and parts[-2] not in gui.HIDDEN_INDEX_ENTRIES:
-            namespaces.add(PurePosixPath(*parts[:-2]))
         for position, part in enumerate(parts[:-1]):
             if part in {"widgets", "data"}:
-                markers.add(PurePosixPath(*parts[:position]).as_posix())
+                markers.add(PurePosixPath(*parts[:position]))
     reports = []
     report_paths = set()
     for key in sorted(objects, key=lambda value: (value.count("/"), value)):
@@ -137,11 +125,11 @@ def materialize(client, bucket: str, prefix: str, objects: dict, source: Path) -
             continue
         if any(part in {"history", ".history", "latest"} for part in parent.parts):
             continue
-        if any(ancestor.as_posix() in report_paths for ancestor in parent.parents):
+        if any(ancestor in report_paths or gui.report_name(ancestor) for ancestor in parent.parents):
             continue
-        if parent.as_posix() in markers or (gui.report_name(parent) and parent not in namespaces):
+        if gui.report_name(parent) or parent in markers:
             reports.append(parent.as_posix())
-            report_paths.add(parent.as_posix())
+            report_paths.add(parent)
             local = source / parent
             local.mkdir(parents=True, exist_ok=True)
             (local / gui.INDEX_FILENAME).touch()
@@ -162,12 +150,11 @@ def materialize(client, bucket: str, prefix: str, objects: dict, source: Path) -
     histories, pending = set(), set()
     for key in objects:
         path = PurePosixPath(key)
-        partial = next((p for p in path.parents if (p.name.startswith("job_") or gui.report_datetime(p))
-                        and (p / gui.INDEX_FILENAME).as_posix() not in objects), None)
+        if any(parent in report_paths for parent in path.parents):
+            continue
+        partial = next((p for p in reversed(path.parents) if gui.report_name(p)), None)
         if partial is not None:
             pending.add(partial.parent)
-            continue
-        if any(parent.as_posix() in report_paths for parent in path.parents):
             continue
         if path.name == gui.INDEX_FILENAME and gui.LATEST_DIRNAME not in path.parts:
             (source / path.parent).mkdir(parents=True, exist_ok=True)
@@ -208,9 +195,12 @@ def index_scope(target, recursive):
 def scan_index(client, bucket, prefix, scope, recursive):
     """Scope both discovery and the subsequent conditional apply/rollback."""
     base = prefix + scope
+    if gui.report_name(Path(prefix)):
+        raise ValueError("--s3-uri must select a navigation root, not an Allure report")
     if recursive:
         items = inventory(client, bucket, base, root=not scope)
-        validate_navigation_root(base, items)
+        if "index.html" in items and any(key.startswith(("widgets/", "data/")) for key in items):
+            raise ValueError("--s3-uri must select a navigation root, not an Allure report")
         return {scope + k: v for k, v in items.items()}
     files, folders = directory_listing(client, bucket, base, root=not scope)
     if folders & {"widgets", "data"}:
@@ -224,7 +214,7 @@ def scan_index(client, bucket, prefix, scope, recursive):
             page = head_if_present(client, bucket, prefix + path + "index.html")
             if page:
                 items[path + "index.html"] = page
-        elif name.startswith("job_") or gui.report_datetime(Path(name)):
+        elif gui.report_name(Path(name)):
             for leaf in ("index.html", gui.MODIFIED_AT_FILENAME, gui.SUMMARY_FILENAME):
                 item = head_if_present(client, bucket, prefix + path + leaf)
                 if item:
@@ -241,7 +231,7 @@ def render_navigation(args, client, bucket, prefix, output, scope, recursive, ob
         for key in objects:
             child = key[len(scope):].rstrip("/")
             if (key.endswith("/") and child not in gui.HIDDEN_INDEX_ENTRIES
-                    and not child.startswith("job_") and not gui.report_datetime(Path(child))):
+                    and not gui.report_name(Path(child))):
                 (target / child).mkdir(exist_ok=True)
     folders = gui.iter_index_folders(target) if recursive else [target]
     previous_pages = {}
@@ -275,7 +265,8 @@ def render_navigation(args, client, bucket, prefix, output, scope, recursive, ob
             record = gui.saved_navigation(folder)
             known = record.get("links", {})
             children = {p.name for p in folder.iterdir() if p.is_dir() and p.name not in gui.HIDDEN_INDEX_ENTRIES}
-            if children.intersection(record.get("reports", {})) - set(reports):
+            children.difference_update(reports)
+            if children.intersection(record.get("reports", {})):
                 raise ValueError("Custom report names require --recursive true")
             # A point refresh cannot tell which unindexed prefixes have an alias.
             links = {name: known[name] for name in children if isinstance(known, dict)
@@ -357,7 +348,8 @@ def prepare(args, client) -> Path:
         plan.update(path=args.path, recursive="true" if recursive else "false")
         if not recursive and not reports:
             plan["children"] = sorted(name.rstrip("/") for name in objects
-                                      if name.endswith("/") and Path(name).name not in gui.HIDDEN_INDEX_ENTRIES)
+                                      if name.endswith("/") and Path(name).name not in gui.HIDDEN_INDEX_ENTRIES
+                                      and not gui.report_name(Path(name)))
     path = output / "plan.json"
     save_plan(path, plan)
     print(f"Prepared {len(plan['operations'])} navigation change(s): {path}")
@@ -829,19 +821,6 @@ def publish_job(args, client=None, credentials=None) -> None:
         scopes = [history_scope, scope]
         previous = {key: inventory(client, bucket, prefix + key + "/", include_markers=True)
                     for key in scopes}
-        # Legacy namespaces can lack intermediate indexes. Look for report
-        # directories at any depth outside the report's own data directories.
-        for key in previous[scope]:
-            *parents, filename = key.split("/")
-            if not parents:
-                continue
-            # A plugin may be named job_* even before the report summary is uploaded.
-            if parents[0] == "plugins" and filename != gui.INDEX_FILENAME:
-                continue
-            if ((len(parents) == 1 and filename == gui.INDEX_FILENAME)
-                    or (parents[0] not in {"data", "widgets", "history"}
-                        and any(gui.report_name(Path(part)) for part in parents))):
-                raise ValueError(f"Cannot replace a namespace with a report: {scope}")
         history_headers = restore_history(history_scope, previous[history_scope])
         provider.build_report(public_dir=public, base_url=public_url,
                               public_title=args.public_title, skip_index=True,
@@ -1063,7 +1042,7 @@ def cleanup(args, client):
         locks.enter_context(publish_lock(client, bucket, prefix, group=group))
         files, folders = listing(base)
         children = folders - {"history", ".history", "latest"}
-        if any(not (name.startswith("job_") or gui.report_datetime(Path(name))) for name in children):
+        if any(not gui.report_name(Path(name)) for name in children):
             print(f"WARNING: skipping mixed namespace {scope}", file=sys.stderr)
             return
         # A publisher can finish between the first GET and the lock.

@@ -650,9 +650,12 @@ def test_full_report_publication_requires_an_owned_prefix(publication):
     assert not client.writes
 
 
-def test_existing_report_cannot_be_used_as_the_storage_root(publication):
+@pytest.mark.parametrize("name", ["job_1", "job_4"])
+def test_existing_report_cannot_be_used_as_the_storage_root(publication, name):
     args, client, _, _ = publication
-    args.s3_uri = f"s3://reports/{ROOT}/job_1"
+    args.s3_uri = f"s3://reports/{ROOT}/{name}"
+    client.add(f"{ROOT}/job_4/index.html", b"allure")
+    client.add(f"{ROOT}/job_4/job_5/index.html", b"asset")
     before = deepcopy(client.objects)
     with pytest.raises(ValueError, match="navigation root"):
         s3.publish_job(args, client)
@@ -2447,31 +2450,22 @@ def test_registration_cannot_overlap_an_existing_namespace(publication, monkeypa
     assert client.objects == before
 
 
-@pytest.mark.parametrize("nested", [
-    "job_5/index.html", "job_5/app.js", "2026-03-01_00-00-00/data/tmp",
-    "branch/job_5/index.html", "plugins/job_5/index.html", "dev/project/branch/2026-03-01_00-00-00/data/tmp",
-])
-def test_s3_retry_cannot_prune_an_old_namespace_with_a_snapshot_name(publication, nested):
-    args, client, _, _ = publication
-    client.add(f"{ROOT}/job_3/index.html", b"legacy navigation")
-    client.add(f"{ROOT}/job_3/{nested}", b"preserve")
-    before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="Cannot replace a namespace"):
-        s3.publish_job(args, client)
-    assert client.objects == before
-
-
 @pytest.mark.parametrize("published", [False, True])
-def test_retry_accepts_plugin_assets_named_like_jobs(publication, published):
+def test_retry_replaces_all_files_under_the_report_name(publication, published):
     args, client, _, _ = publication
     if published:
         s3.publish_job(args, client)
-    plugin = f"{ROOT}/job_3/plugins/job_status/plugin.js"
-    client.add(plugin, b"old plugin")
+    obsolete = [
+        "job_5/index.html", "job_5/app.js", "2026-03-01_00-00-00/data/tmp",
+        "branch/job_5/index.html", "plugins/job_5/index.html", "plugins/job_status/plugin.js",
+    ]
+    for path in obsolete:
+        client.add(f"{ROOT}/job_3/{path}", b"old asset")
     args.public_dir = "retry"
     s3.publish_job(args, client)
-    assert plugin not in client.objects
-    assert f"{ROOT}/job_3/index.html" in client.objects
+    for path in obsolete:
+        assert f"{ROOT}/job_3/{path}" not in client.objects
+    assert client.objects[f"{ROOT}/job_3/index.html"]["body"] == b"<html>new report</html>"
 
 
 def test_direct_retry_uses_the_marker_when_index_lacks_the_id(publication, monkeypatch):

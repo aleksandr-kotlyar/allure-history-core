@@ -11,6 +11,7 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 import pytest
 
+import generate_index as gui
 import s3_adapter as s3
 
 
@@ -315,9 +316,12 @@ def test_modified_preview_is_rejected_before_storage_changes(tmp_path, store):
     assert store.writes == []
 
 
-def test_s3_scope_cannot_be_an_existing_report_itself(tmp_path, store):
+@pytest.mark.parametrize("recursive", ["true", "false"])
+@pytest.mark.parametrize("name", ["2026-10-26_09-00-00", "job_named"])
+def test_s3_scope_cannot_be_an_existing_report_itself(tmp_path, store, name, recursive):
+    store.add(f"archive/{name}/index.html", b"report")
     before = deepcopy(store.objects)
-    args = argparse.Namespace(s3_uri="s3://reports/archive/dev/qa-python/qa-mdsp-latest/2026-10-26_09-00-00",
+    args = argparse.Namespace(s3_uri=f"s3://reports/archive/{name}", path="/", recursive=recursive,
                               public_url="https://reports.test/report", output_dir=str(tmp_path / "plan"),
                               public_title="QA reports")
     with pytest.raises(ValueError, match="navigation root"):
@@ -869,12 +873,30 @@ def test_scoped_override_does_not_change_default_for_unindexed_descendants(tmp_p
     assert b"../master/latest/" in store.objects["archive/dev/app/latest/index.html"]["body"]
 
 
-def test_recursive_refresh_recognizes_a_legacy_dated_namespace(tmp_path, store):
-    group = "dev/app/2025-01-02_00-00-00-abcd"
-    store.add(f"archive/{group}/index.html", b"legacy navigation")
-    store.add(f"archive/{group}/job_5/index.html", b"allure")
-    plan = scoped(tmp_path, store, "dev/app", "true")
-    assert json.loads(plan.read_text())["reports"] == [group + "/job_5"]
+@pytest.mark.parametrize("recursive", ["true", "false"])
+@pytest.mark.parametrize("name", ["job_named", "2025-01-02_00-00-00", "2025-01-02_00-00-00-abcd"])
+def test_refresh_stops_at_report_names(tmp_path, store, name, recursive):
+    root = "archive/dev/app"
+    previous = {"version": 1, "reports": {}, "links": {name: "namespace"}}
+    store.add(f"{root}/index.html", (gui.NAVIGATION_TAG + json.dumps(previous) + "</script>").encode())
+    store.add(f"{root}/{name}/index.html", b"allure")
+    store.add(f"{root}/{name}/job_5/index.html", b"asset")
+    store.add(f"{root}/job_partial/job_6/index.html", b"upload")
+
+    plan = scoped(tmp_path, store, "dev/app", recursive)
+    assert json.loads(plan.read_text())["reports"] == [f"dev/app/{name}"]
     s3.apply_plan(plan, store)
-    assert store.objects[f"archive/{group}/job_5/index.html"]["body"] == b"allure"
-    assert b"job_5/" in store.objects[f"archive/{group}/latest/index.html"]["body"]
+    page = store.objects[f"{root}/index.html"]["body"]
+    assert name not in json.loads(gui.read_inline(BytesIO(page))).get("links", {})
+    assert f"/{name}/".encode() in store.objects[f"{root}/latest/index.html"]["body"]
+    assert store.objects[f"{root}/{name}/index.html"]["body"] == b"allure"
+    assert f"{root}/{name}/latest/index.html" not in store.objects
+    assert f"{root}/job_partial/index.html" not in store.objects
+    assert not any(key.startswith(f"{root}/{name}/") for key in store.reads)
+
+
+def test_point_refresh_excludes_unfinished_reports_from_child_groups(tmp_path, store):
+    store.add("archive/dev/app/job_partial/job_5/index.html", b"asset")
+    store.add("archive/dev/app/master/job_1/index.html", b"report")
+    plan = scoped(tmp_path, store, "dev/app")
+    assert json.loads(plan.read_text())["children"] == ["dev/app/master"]
