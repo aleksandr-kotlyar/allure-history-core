@@ -1001,13 +1001,19 @@ def read_report_summary(report: Path) -> ReportSummary | None:
     if data is None:
         return None
     statistic, time = data
+    return report_summary(statistic, time.get("duration"))
+
+
+def report_summary(statistic: dict | None, duration: object) -> ReportSummary | None:
+    if statistic is None:
+        return None
     total, count_parts = summary_counts(statistic)
 
     return ReportSummary(
         status=summary_status(statistic, total),
         counts=count_parts,
         total=total,
-        duration_ms=numeric_value(time.get("duration")),
+        duration_ms=numeric_value(duration),
     )
 
 
@@ -1117,9 +1123,9 @@ def generate_latest_alias(
     root: Path | None = None, report_base_url: str = "", default_ns: str = "", links=None,
 ) -> Path | None:
     if latest_report:
-        relative_path = "../" + link_for(latest_report)
-        if report_base_url:
-            relative_path = report_href(latest_report, root, report_base_url)
+        relative_path = report_href(latest_report, root, report_base_url)
+        if not report_base_url:
+            relative_path = "../" + relative_path
     else:
         primary = folder / default_namespace(default_ns or saved_navigation(folder).get("default_namespace", ""))
         if not (has_reports(primary) if links is None else links.get(primary.name) == "namespace"):
@@ -1208,9 +1214,9 @@ def link_for(entry: Path) -> str:
 
 
 def report_href(entry: Path, root: Path | None, report_base_url: str) -> str:
-    if report_base_url and root is not None and is_report_folder(entry):
+    if report_base_url and root is not None:
         return report_base_url.rstrip("/") + "/" + link_for_path(entry.relative_to(root))
-    return link_for(entry)
+    return quote(entry.name, safe="") + "/"
 
 
 def label_for(entry: Path) -> str:
@@ -1299,7 +1305,7 @@ def root_intro_html(folder: Path, root: Path | None = None) -> str:
 
 
 def entry_title_html(
-    entry: Path, is_latest: bool, root: Path | None = None, report_base_url: str = "",
+    entry: Path, is_latest: bool, root: Path | None = None, report_base_url: str = "", *, is_report: bool = False,
 ) -> str:
     badge = ' <span class="latest-badge">latest</span>' if is_latest else ""
 
@@ -1309,8 +1315,8 @@ def entry_title_html(
         "{badge}"
         "</div>"
     ).format(
-        href=escape(report_href(entry, root, report_base_url), quote=True),
-        label=escape(label_for(entry)),
+        href=escape(report_href(entry, root, report_base_url) if is_report else link_for(entry), quote=True),
+        label=escape(entry.name + "/" if is_report else label_for(entry)),
         badge=badge,
     )
 
@@ -1451,7 +1457,7 @@ def entry_row(
     role: str = "",
     modified_at: str = "",
 ) -> list[str]:
-    title = entry_title_html(entry, latest_report == entry, root, report_base_url)
+    title = entry_title_html(entry, latest_report == entry, root, report_base_url, is_report=entry in summaries)
     summary_cells = report_summary_cells(entry, summaries.get(entry), root, report_base_url) if summaries else []
     primary_cells = (
         branch_entry_cells(entry, role)
@@ -1465,6 +1471,8 @@ def entry_row(
             primary_cells[0] = primary_cells[0].replace(
                 "</td>", f' <a class="latest-report-link" href="{href}">latest</a></td>')
         return ['            <tr data-list-row>', *primary_cells, "            </tr>"]
+    if entry in summaries and not modified_at:
+        modified_at = "n/a"
     return [
         '            <tr data-list-row>',
         *primary_cells,
@@ -1533,18 +1541,18 @@ def generator_footer_html() -> str:
 
 
 def navigation_json(folder: Path, latest: Path | None, summaries: dict[Path, ReportSummary | None],
-                    dates: dict[Path, str], default_ns: str = "", links=None) -> str:
+                    dates: dict[Path, str], default_ns: str = "", links=None, cached_reports=None) -> str:
     reports = {}
     for entry, summary in summaries.items():
-        if (entry / INDEX_FILENAME).is_file():
-            reports[entry.name] = {
-                "modified_at": dates[entry],
-                "statistic": {"total": summary.total, **{c.status: c.count for c in summary.counts}} if summary else None,
-                "duration": summary.duration_ms if summary else None,
-            }
-            if DATED_REPORT.fullmatch(entry.name):
-                # Empty means a legacy snapshot whose marker has already been checked.
-                reports[entry.name]["report_id"] = dated_report_id(entry)
+        reports[entry.name] = {
+            "modified_at": dates[entry],
+            "statistic": {"total": summary.total, **{c.status: c.count for c in summary.counts}} if summary else None,
+            "duration": summary.duration_ms if summary else None,
+        }
+        if DATED_REPORT.fullmatch(entry.name):
+            # Empty means a legacy snapshot whose marker has already been checked.
+            row = (cached_reports or {}).get(entry.name)
+            reports[entry.name]["report_id"] = row.get("report_id", "") if row else dated_report_id(entry)
     record = {"version": 1, "latest": None, "reports": reports}
     if default_ns:
         record["default_namespace"] = default_ns
@@ -1569,7 +1577,7 @@ def encode_navigation(record: dict) -> str:
 def build_index_html(
     folder: Path, entries: list[Path], summaries: dict[Path, ReportSummary | None],
     *, root: Path | None = None, report_base_url: str = "",
-    default_ns: str, links: dict[str, str], dates: dict[Path, str],
+    default_ns: str, links: dict[str, str], dates: dict[Path, str], cached_reports=None,
 ) -> str:
     title = display_path(folder, root)
     desktop_batch_size, mobile_batch_size = configured_list_batch_sizes()
@@ -1615,13 +1623,15 @@ def build_index_html(
         rows.extend(empty_row(column_count))
 
     body = "\n".join(rows)
+    navigation = navigation_json(folder, latest_report, summaries, dates,
+                                 default_ns if show_branch_navigation else "", links, cached_reports)
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    {NAVIGATION_TAG}{navigation_json(folder, latest_report, summaries, dates, default_ns if show_branch_navigation else "", links)}</script>
+    {NAVIGATION_TAG}{navigation}</script>
     <title>{escape(title)}</title>
     <script>
 {THEME_INIT_SCRIPT.rstrip()}
@@ -1664,7 +1674,7 @@ def build_index_html(
 def index_folder(
     folder: str | Path, *, root: Path | None = None,
     output_dir: Path | None = None, report_base_url: str = "", default_ns: str = "",
-    links: dict[str, str] | None = None,
+    links: dict[str, str] | None = None, cached_reports: dict[str, dict] | None = None,
 ) -> Path:
     path = Path(folder)
     path.mkdir(parents=True, exist_ok=True)
@@ -1677,15 +1687,28 @@ def index_folder(
     default_ns = default_namespace(default_ns or saved_navigation(path).get("default_namespace", ""))
     entries = iter_entries(path)
     dates = {entry: read_modified_at(entry) for entry in entries if is_report_folder(entry)}
+    # S3 supplies only live, retained rows. New and repaired reports come from disk.
+    cached_reports = cached_reports or {}
+    for name, row in cached_reports.items():
+        entry = path / name
+        entries.append(entry)
+        stamp = row.get("modified_at")
+        dates[entry] = stamp if isinstance(stamp, str) else ""
     if dates:
         entries.sort(key=lambda entry: entry_sort_key(entry, dates.get(entry, "")))
-    summaries = {entry: read_report_summary(entry) for entry in entries if entry in dates}
+    summaries = {}
+    for entry in entries:
+        if entry in dates:
+            row = cached_reports.get(entry.name)
+            summaries[entry] = report_summary(row["statistic"], row["duration"]) if row else read_report_summary(entry)
     if links is None:
         links = {} if summaries else child_links(entries, destination)
+    latest = next(iter(summaries), None)
     index_path.write_text(build_index_html(path, entries, summaries, root=root, default_ns=default_ns,
-                                         links=links, dates=dates, report_base_url=report_base_url), encoding="utf-8")
+                                         links=links, dates=dates, report_base_url=report_base_url,
+                                         cached_reports=cached_reports), encoding="utf-8")
 
-    generate_latest_alias(path, next(iter(summaries), None), output_folder=destination,
+    generate_latest_alias(path, latest, output_folder=destination,
                           root=root, default_ns=default_ns, links=links,
                           report_base_url=report_base_url)
 

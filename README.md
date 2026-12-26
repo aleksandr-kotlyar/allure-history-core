@@ -228,7 +228,9 @@ the actual report URL from Core output, so `CI_PAGES_URL` is not required here.
 
 For each group, the publisher reads `history/` first. If it is empty, the
 publisher reads legacy `.history/` and leaves it untouched. New trends always
-go to `history/`. A failed listing or download stops publication.
+go to `history/`. A single conditional GET per current history file provides
+both the contents for generation and the original metadata for rollback.
+A failed listing or download stops publication.
 
 The default workspace is `allure-s3/public`; it must be empty before publication.
 It contains the new report, current history and a sparse navigation tree, rather
@@ -251,7 +253,10 @@ can still use `.allure-history-navigation.json`. Without either pointer,
 Core discovers the subtree through folder listings and report metadata.
 
 For the current group, Core matches cached rows against a live listing and
-reads individual reports only for new or invalid rows. The first publication
+renders retained rows directly from the embedded JSON. With a complete
+index, the namespace lock lets Core reuse the initial listings of the
+namespace, history and target report. The index write still checks its ETag.
+Only new or invalid rows need individual report metadata. The first publication
 without a usable index discovers the reports once. A retry rebuilds its row from the replacement report. After a successful
 publication Core retires verified sidecars. A failure at this last step leaves
 the new report, trend and index published together. After editing files inside an indexed report outside Core,
@@ -263,14 +268,16 @@ before deleting a recognised legacy JSON file with its original ETag.
 Existing neighbouring pages are left alone. New pages need no separate JSON.
 
 Core sends explicit file lists to `s5cmd run` for batch uploads of report
-assets and history, history downloads and backups before a retry. Each
-batch uses the endpoint, region and credentials resolved by boto3. Core
-uploads the report entry page only after all assets succeed.
+assets and history, and for legacy history imports. Each batch uses the endpoint,
+region and credentials resolved by boto3. Core uploads the report entry page
+only after all assets succeed.
 
 Boto3 handles single files, navigation, conditional writes, locks, rollback
 and deletion. S3 publishing keeps every previous run, even if `REPORTS_TO_KEEP`
-is set. A retry replaces the same snapshot. Schedule cleanup separately
-according to your storage policy.
+is set. A retry replaces the same snapshot. After successful publication,
+Core deletes obsolete files inside that report, including leftovers from
+interrupted uploads and legacy files. Reserve that path exclusively for Core.
+Schedule cleanup separately according to your storage policy.
 
 Publication requires a **dedicated non-root prefix**, exclusively owned by this
 tree. Do not choose a prefix containing unrelated storage, or use overlapping
@@ -297,9 +304,12 @@ Update publishers, refresh jobs and cleanup jobs together. Older readers
 that require directory or latest timestamps can reject the new indexes
 even during a cleanup preview.
 
-The publisher backs up files it replaces and attempts to restore them if a
-transfer fails. A killed process or a second failure during recovery can still
-require a retry. Reserve `.allure-history-locks/` at the archive root for
+On failure, Core attempts to restore shared history and navigation. It
+overwrites the report in place without downloading a backup. A failed
+replacement can leave a mixture of old and new files at the published URL.
+Retry with the same report ID in a clean workspace to repair it.
+
+Reserve `.allure-history-locks/` at the archive root for
 `groups/<group path>` and `parents`. The archive-wide maintenance lock is
 `.allure-history-index.lock`. Confirm that the owner has stopped before removing a stale lock.
 
@@ -340,49 +350,39 @@ also needs a recursive refresh to identify the report.
 ## Cleaning up S3 by age
 
 Use a separate schedule to choose the cutoff for **one exact namespace**.
-Skip namespaces with unlimited retention. Without `--apply`, Core lists the
-namespace and reads its index to print `Candidate:` lines. It takes no locks
-and makes no requests to individual reports.
+Skip namespaces with unlimited retention. Core reads the embedded report rows
+from the namespace index in one GET. Preview prints `Candidate:` lines. Preview
+and runs with no candidates take no locks and perform no writes. Legacy
+indexes with separate metadata require additional reads.
 
 ```sh
 allure-history-s3 cleanup --s3-uri s3://reports/team \
   --path dev/app/feature --before 2026-01-01T00:00:00Z
 ```
 
-Append `--apply` to re-evaluate under the publication lock and delete reports
-strictly older than the cutoff. The age comes from the individual report's
-indexed `modified_at`. An unknown date keeps that report with a warning.
-Only `--apply` checks each candidate's files and marker before deletion.
-Core warns and skips a report if its `.modified_at` marker or the
-`files_sha256` digest inside it is missing. Other verified reports can
-still expire. Skipped reports keep their index entries and preserve
-the namespace and its history. Refreshing navigation does not add a digest
-to legacy reports.
-For reports with a digest, a stale date or report ID stops cleanup for
-the namespace. Restore any partially deleted report before retrying.
-If the embedded metadata exceeds 32 MB, Core
-marks the report list as truncated and refuses cleanup until the archive
-is split into smaller namespaces.
+With `--apply` and at least one candidate, Core locks the namespace, checks
+the live listing and re-reads the index if its ETag changed. The indexed
+report date (`modified_at`) determines expiration. Only dates strictly older
+than the cutoff qualify. An unknown date keeps the report with a warning.
+
+Reserve each report prefix exclusively for Core. Cleanup lists the keys
+under each expired report once and deletes **everything under that prefix**,
+including custom attachments and legacy files. It does not read individual
+report markers or check file name digests. Cleanup never scans retained
+report contents. It keeps history while at least one report remains.
+
 Mixed trees are skipped. A missing or inconsistent index requires a targeted
-`refresh-gui`. A partial cleanup preserves the trend files. The last report
-also retires the managed namespace and empty managed ancestors up to the
-archive root. Foreign objects stop the cascade. New S3 snapshots record a
-digest of generated file names inside the existing `.modified_at` marker.
-Extra or missing files stop expiration. The digest covers file names only.
-Keep the archive prefix exclusive to Core.
+`refresh-gui`. Cleanup refuses truncated indexes. Removing the last report
+retires the managed namespace and empty managed ancestors up to the archive
+root. Unrecognized files outside report prefixes stop the cascade.
 
-A retry that needs to remove files from a published report must verify
-the original digest. If it is missing or mismatched, the job stops before
-uploading the replacement. Retries that require no file removal and recovery
-of an unfinished first upload still work without a digest.
-
-The command issues conditional deletes for listed keys only. S3 cannot make
-a sequence of object deletes atomic. After an interrupted deletion inspect
-the named prefix. If files are missing, restore the original snapshot from
-a trusted backup or republish the same report ID. Run a targeted refresh,
-check the cleanup preview, then retry. Refresh only repairs navigation and
-cannot reconstruct missing report assets. A scheduler processing several paths should
-collect failures, continue independent paths and exit nonzero if any failed.
+Cleanup deletes report files before updating `latest` and the index.
+Each delete checks the listed ETag. If a delete fails, the old index
+still names the expired reports. Retry `cleanup --apply` with the same
+path and cutoff. Core skips expired prefixes already gone and deletes
+the remaining files, then publishes navigation. A missing retained
+prefix or an unexpected report stops deletion. Once the namespace is
+empty, rerunning `cleanup --apply` is a no-op.
 
 ## Existing reports in S3
 

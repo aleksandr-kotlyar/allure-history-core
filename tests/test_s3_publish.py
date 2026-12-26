@@ -11,7 +11,7 @@ import shlex
 import subprocess
 from types import SimpleNamespace
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, IncompleteReadError
 import pytest
 
 import allure_history
@@ -156,7 +156,10 @@ def test_s3_job_restores_builds_publishes_and_comments_without_git(publication, 
                 "archive/other/main/index.html", "archive/manual.txt", "outside/keep.bin"):
         assert client.objects[key] == before[key]
         assert ("put", key) not in client.writes
-    assert all(key in {"archive/other/index.html", "archive/other/main/index.html"}
+    new_pages = {"archive/index.html", "archive/dev/index.html", "archive/dev/project/index.html",
+                 f"{ROOT}/index.html", f"{ROOT}/latest/index.html"}
+    assert all(client.reads.count(key) == 1 for key in new_pages)
+    assert all(key in new_pages or key in {"archive/other/index.html", "archive/other/main/index.html"}
                or key.endswith(("/history/history.json", "/history/obsolete.json",
                              "/widgets/summary.json", "/.modified_at",
                              "/" + gui.NAVIGATION_METADATA_FILENAME)) for key in client.reads)
@@ -169,13 +172,10 @@ def test_s3_job_restores_builds_publishes_and_comments_without_git(publication, 
         assert f"public-dir={Path(args.public_dir).resolve()}" in Path("outputs").read_text()
 
 
-def test_s5cmd_batches_only_selected_history_and_assets_before_entry_page(publication):
+def test_s5cmd_batches_only_selected_assets_before_entry_page(publication):
     args, client, _, _ = publication
     s3.publish_job(args, client)
-    downloads, uploads = client.batches
-    assert {cmd[-2] for cmd in downloads} == {
-        f"s3://reports/{ROOT}/history/{name}.json" for name in ("history", "obsolete")
-    }
+    uploads, = client.batches
     assert {cmd[-1] for cmd in uploads} == {
         f"s3://reports/{ROOT}/job_3/{key}" for key in
         (".modified_at", "app.js", "data/log.txt", "history/history.json", "widgets/summary.json")
@@ -184,8 +184,10 @@ def test_s5cmd_batches_only_selected_history_and_assets_before_entry_page(public
     assert all(("put", cmd[-1].removeprefix("s3://reports/")) in client.writes[:entry] for cmd in uploads)
 
 
-def test_failed_batch_download_aborts_publication_and_releases_lock(publication, monkeypatch):
+def test_failed_legacy_batch_download_aborts_publication_and_releases_lock(publication, monkeypatch):
     args, client, restored, comments = publication
+    for name in ("history.json", "obsolete.json"):
+        client.objects[f"{ROOT}/.history/{name}"] = client.objects.pop(f"{ROOT}/history/{name}")
     before = deepcopy(client.objects)
 
     def fail(command, **kwargs):
@@ -222,6 +224,29 @@ def test_asset_upload_failure_keeps_old_history_and_reports_and_does_not_publish
     assert f"{ROOT}/job_3/index.html" not in client.objects
     assert "archive/" + s3.LOCK_NAME not in client.objects
     assert not comments
+
+
+def test_failed_first_upload_lists_written_keys_instead_of_checking_each_file(publication, monkeypatch):
+    from unittest.mock import Mock
+
+    args, client, _, _ = publication
+    s3.publish_job(args, client)
+    args.public_dir = "new/public"
+    monkeypatch.setenv("GITHUB_RUN_ID", "4")
+    prefix = f"{ROOT}/job_4/"
+    before = deepcopy(client.objects)
+    client.fail_key = prefix + "data/log.txt"
+    client.fail_after_write = True
+    client.listings.clear()
+    head = Mock(wraps=client.head_object)
+    monkeypatch.setattr(client, "head_object", head)
+
+    with pytest.raises(RuntimeError, match="lost upload response"):
+        s3.publish_job(args, client)
+
+    assert client.listings.count((prefix, None)) == 2  # initial inventory and failure cleanup
+    assert not any(c.kwargs["Key"].startswith(prefix) for c in head.call_args_list)
+    assert client.objects == before
 
 
 def test_busy_prefix_refuses_publication(publication, monkeypatch):
@@ -286,17 +311,16 @@ def test_parallel_siblings_keep_both_links_and_histories(publication, monkeypatc
     assert not any(key.startswith("archive/" + s3.LOCK_DIR + "/") for key in client.objects)
 
 
-def test_report_lock_survives_until_rollback_finishes(publication, monkeypatch):
+def test_report_lock_survives_until_history_rollback_finishes(publication, monkeypatch):
     args, client, _, _ = publication
-    key = ROOT + "/job_3/index.html"
-    client.add(key, b"old report")
+    key = ROOT + "/history/history.json"
     client.fail_key = key
     client.fail_after_write = True
     put = client.put_object
     restored = []
 
     def during_rollback(**kwargs):
-        if kwargs["Key"] == key and kwargs["Body"] == b"old report":
+        if kwargs["Key"] == key and kwargs["Body"] == b'"previous trend"':
             restored.append(GROUP_LOCK in client.objects)
         return put(**kwargs)
 
@@ -675,7 +699,7 @@ def test_s3_publication_only_uses_snapshot_markers(publication, monkeypatch, leg
     marker = client.objects[f"{ROOT}/job_3/.modified_at"]["body"].decode()
     row = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]["job_3"]
     assert row["modified_at"] == marker.splitlines()[0]
-    assert "files_sha256=" in marker
+    assert "files_sha256=" not in marker
 
 
 def test_s3_keeps_out_of_order_reports(publication):
@@ -743,11 +767,17 @@ def test_repeat_publication_reads_one_index_and_skips_retained_reports(publicati
     retained = tuple(f"{ROOT}/{name}/" for name in before)
     assert client.reads.count(page) == 1
     assert page not in heads
+    alias = f"{ROOT}/latest/index.html"
+    assert client.reads.count(alias) == 1
+    assert alias not in heads
     assert not any(key.startswith(retained) for key in client.reads + heads)
     assert not any(key.startswith(retained) for key, _ in client.listings)
     assert restored == ["previous trend", "new trend"]
     html = client.objects[page]["body"]
     after = embedded(html)["reports"]
+    local = Path(args.public_dir) / GROUP
+    assert not any((local / name).exists() for name in before)
+    assert (local / f"job_{count + 1}" / "index.html").is_file()
     assert after.pop(f"job_{count + 1}")["statistic"] == {"total": 1, "passed": 1}
     assert after == before
     assert b"2 issues" in html and b"7 total" in html and b"1m 03s" in html
@@ -821,7 +851,7 @@ def test_cached_rows_follow_live_prefixes_and_retries(publication, monkeypatch):
 @pytest.mark.parametrize("failure, after_write", [
     ("history/history.json", False), ("index.html", False), ("index.html", True),
 ])
-def test_interrupted_retry_cannot_leave_a_stale_row(publication, monkeypatch, failure, after_write):
+def test_next_retry_repairs_interrupted_report_and_replaces_the_row(publication, monkeypatch, failure, after_write):
     args, client, _, _ = publication
     monkeypatch.setenv("REPORTS_TO_KEEP", "0")
     summary = f"{ROOT}/job_2/widgets/summary.json"
@@ -829,18 +859,17 @@ def test_interrupted_retry_cannot_leave_a_stale_row(publication, monkeypatch, fa
     s3.publish_job(args, client)
     args.public_dir = "retry/public"
     monkeypatch.setenv("GITHUB_RUN_ID", "2")
-    # The group writer now restores the snapshot as well as history on failure.
     before = deepcopy(client.objects)
     client.fail_key = f"{ROOT}/{failure}"
     client.fail_after_write = after_write
     with pytest.raises(RuntimeError, match="synthetic"):
         s3.publish_job(args, client)
-    assert client.objects == before
+    for key in ("index.html", "latest/index.html", "history/history.json"):
+        assert client.objects[f"{ROOT}/{key}"] == before[f"{ROOT}/{key}"]
     args.public_dir = "next/public"
-    monkeypatch.setenv("GITHUB_RUN_ID", "4")
     s3.publish_job(args, client)
     row = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]["job_2"]
-    assert row["statistic"] == {"total": 7, "failed": 7}
+    assert row["statistic"] == {"total": 1, "passed": 1}
 
 
 def test_cached_row_cannot_authorize_deleting_an_incomplete_prefix(publication, monkeypatch):
@@ -1048,11 +1077,36 @@ def test_refresh_between_group_listing_and_json_read_keeps_publication_valid(pub
     assert b"17 passed" in html and b"job_4/" in html
 
 
-def test_warm_index_uses_refreshed_rows_and_rolls_back_to_fresh_json(publication, monkeypatch):
+def test_locked_publish_does_not_overwrite_a_conflicting_index(publication, monkeypatch):
+    args, client, _, _ = publication
+    s3.publish_job(args, client)
+    page = f"{ROOT}/index.html"
+    before = deepcopy(client.objects)
+    build = github_adapter.build_report
+
+    def unexpected_edit(**kwargs):
+        build(**kwargs)
+        client.add(page, b"changed outside the lock")
+
+    monkeypatch.setattr(github_adapter, "build_report", unexpected_edit)
+    monkeypatch.setenv("GITHUB_RUN_ID", "4")
+    args.public_dir = "second/public"
+    with pytest.raises(s3.IndexChanged, match="before publication"):
+        s3.publish_job(args, client)
+    assert client.objects[page]["body"] == b"changed outside the lock"
+    assert {k: v for k, v in client.objects.items() if k != page} == {
+        k: v for k, v in before.items() if k != page
+    }
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+def test_incomplete_index_uses_refreshed_rows_and_rolls_back_to_fresh_json(publication, monkeypatch, after_write):
     args, client, _, _ = publication
     monkeypatch.setenv("REPORTS_TO_KEEP", "4")
     s3.publish_job(args, client)
     cache = f"{ROOT}/index.html"
+    # An unindexed report triggers recovery with live discovery.
+    client.add(f"{ROOT}/job_5/index.html", b"legacy")
     old = client.objects[cache]
     build = github_adapter.build_report
     refreshed = {}
@@ -1065,11 +1119,13 @@ def test_warm_index_uses_refreshed_rows_and_rolls_back_to_fresh_json(publication
         client.add(cache, (plan.parent / "public" / GROUP / "index.html").read_bytes())
         refreshed.update(client.objects[cache])
         client.fail_key = cache
+        client.fail_after_write = after_write
 
     monkeypatch.setattr(github_adapter, "build_report", refresh_during_generation)
     monkeypatch.setenv("GITHUB_RUN_ID", "4")
     args.public_dir = "second/public"
-    with pytest.raises(RuntimeError, match="interrupted upload"):
+    error = "lost upload response" if after_write else "interrupted upload"
+    with pytest.raises(RuntimeError, match=error):
         s3.publish_job(args, client)
     assert b"23 passed" in (Path(args.public_dir) / GROUP / "index.html").read_bytes()
     assert client.objects[cache] == refreshed != old
@@ -1162,7 +1218,10 @@ def test_existing_namespace_never_visits_parents_or_siblings(publication, monkey
 
     assert restored == ["previous trend", "new trend"]
     assert all(key.startswith(ROOT + "/") or key == "archive/" + s3.LOCK_NAME for key in client.reads + heads)
-    assert all(prefix.startswith(ROOT + "/") for prefix, _ in client.listings)
+    assert not any(key.startswith(f"{ROOT}/job_{run_id}/") for key in heads)
+    assert sorted(client.listings) == sorted([
+        (ROOT + "/", "/"), (f"{ROOT}/history/", None), (f"{ROOT}/job_{run_id}/", None),
+    ])
     assert all(key.startswith(ROOT + "/") or key == GROUP_LOCK for _, key in client.writes)
     for key in before.keys() | client.objects.keys():
         if not key.startswith(ROOT + "/"):
@@ -1630,22 +1689,39 @@ def test_retry_cleans_only_its_own_incomplete_upload(publication):
 
 
 @pytest.mark.parametrize("after_write", [False, True])
-def test_failed_retry_restores_live_report(publication, after_write):
+@pytest.mark.parametrize("failure", ["data/log.txt", "widgets/summary.json", "index.html"])
+def test_failed_retry_reuploads_without_backing_up_the_report(publication, failure, after_write):
     args, client, _, comments = publication
-    for name in ("index.html", "widgets/summary.json", "app.js"):
-        client.add(f"{ROOT}/job_3/{name}", b"original", ContentType="text/plain")
+    s3.publish_job(args, client)
+    prefix = f"{ROOT}/job_3/"
+    client.add(prefix + "app.js", b"old asset")
+    client.add(prefix + "obsolete.txt", b"old attachment")
+    client.add(f"{ROOT}/history/history.json", b'"previous trend"', Metadata={"owner": "original"})
     before = deepcopy(client.objects)
-    client.fail_key = f"{ROOT}/job_3/widgets/summary.json"
+    client.reads.clear()
+    client.writes.clear()
+    comments.clear()
+    args.public_dir = "interrupted"
+    client.fail_key = prefix + failure
     client.fail_after_write = after_write
+
     with pytest.raises(RuntimeError, match="synthetic"):
         s3.publish_job(args, client)
-    _, backup, uploads = client.batches
-    assert {cmd[-2] for cmd in backup} == {
-        f"s3://reports/{ROOT}/job_3/{name}" for name in ("index.html", "widgets/summary.json", "app.js")
-    }
-    assert all(cmd[-1].startswith(f"s3://reports/{ROOT}/job_3/") for cmd in uploads)
-    assert client.objects == before
+
     assert not comments
+    assert client.objects[prefix + "app.js"]["body"] == b"const report = 3;"
+    assert prefix + "obsolete.txt" in client.objects
+    assert {k: v for k, v in client.objects.items() if not k.startswith(prefix)} == {
+        k: v for k, v in before.items() if not k.startswith(prefix)
+    }
+    args.public_dir = "recovered"
+    s3.publish_job(args, client)
+
+    assert not any(key.startswith(prefix) for key in client.reads)
+    assert prefix + "obsolete.txt" not in client.objects
+    assert client.objects[prefix + "index.html"]["body"] == b"<html>new report</html>"
+    assert client.objects[f"{ROOT}/history/history.json"]["body"] == b'"new trend"'
+    assert len(comments) == 1
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -1751,6 +1827,54 @@ def test_failed_migration_leaves_only_the_legacy_history(publication):
     assert not any(key.startswith(f"{ROOT}/history/") for key in client.objects)
 
 
+def test_history_rollback_reuses_bytes_and_headers_from_the_initial_get(publication, monkeypatch):
+    from unittest.mock import Mock
+
+    args, client, _, _ = publication
+    key = f"{ROOT}/history/history.json"
+    client.add(key, b'"previous trend"', Metadata={"owner": "original"}, CacheControl="no-store")
+    before = deepcopy(client.objects)
+    get = Mock(wraps=client.get_object)
+    head = Mock(wraps=client.head_object)
+    monkeypatch.setattr(client, "get_object", get)
+    monkeypatch.setattr(client, "head_object", head)
+    client.fail_key = f"{ROOT}/latest/index.html"
+    with pytest.raises(RuntimeError, match="interrupted upload"):
+        s3.publish_job(args, client)
+    get.assert_any_call(Bucket="reports", Key=key, IfMatch=before[key]["ETag"])
+    assert client.reads.count(key) == 1
+    assert not any(c.kwargs["Key"] == key for c in head.call_args_list)
+    assert client.objects == before
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_history_requires_a_complete_download_before_generation(publication, monkeypatch, recover):
+    args, client, restored, _ = publication
+    key = f"{ROOT}/history/history.json"
+    before = deepcopy(client.objects)
+    get = client.get_object
+    bodies = []
+
+    def interrupted(**kwargs):
+        response = get(**kwargs)
+        if kwargs["Key"] == key:
+            if not recover or not bodies:
+                response["Body"] = BytesIO(b"short")
+            bodies.append(response["Body"])
+        return response
+
+    monkeypatch.setattr(client, "get_object", interrupted)
+    if recover:
+        s3.publish_job(args, client)
+        assert restored == ["previous trend"]
+        assert len(bodies) == 2
+    else:
+        with pytest.raises(IncompleteReadError):
+            s3.publish_job(args, client)
+        assert not restored and client.objects == before
+    assert bodies and all(body.closed for body in bodies)
+
+
 def test_history_access_error_never_starts_an_empty_history(publication, monkeypatch):
     args, client, restored, _ = publication
     client.add(f"{ROOT}/.history/history.json", b'"legacy trend"')
@@ -1759,7 +1883,7 @@ def test_history_access_error_never_starts_an_empty_history(publication, monkeyp
     def deny(*args, **kwargs):
         raise ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject")
 
-    monkeypatch.setattr(client, "download_file", deny)
+    monkeypatch.setattr(client, "get_object", deny)
     with pytest.raises(ClientError, match="AccessDenied"):
         s3.publish_job(args, client)
     assert not restored
@@ -1844,14 +1968,45 @@ def test_concurrent_publications_use_fresh_history_and_shared_indexes(publicatio
             assert root + name + "/job_" + run + "/index.html" in client.objects
 
 
-@pytest.mark.parametrize("key", [f"{ROOT}/history/history.json", f"{ROOT}/index.html"])
+@pytest.mark.parametrize("replacement, error", [(b"other redirect", "PreconditionFailed"), (None, "NoSuchKey")])
+def test_latest_backup_pins_retries_after_a_short_read(publication, monkeypatch, replacement, error):
+    args, client, _, comments = publication
+    key = f"{ROOT}/latest/index.html"
+    client.add(key, b"old redirect")
+    before = deepcopy(client.objects)
+    get = client.get_object
+
+    def interrupt(**kwargs):
+        response = get(**kwargs)
+        if kwargs["Key"] == key and client.reads.count(key) == 1:
+            response["Body"] = BytesIO(b"short")
+            if replacement is None:
+                del client.objects[key]
+            else:
+                client.add(key, replacement)
+        return response
+
+    monkeypatch.setattr(client, "get_object", interrupt)
+    with pytest.raises(ClientError, match=error):
+        s3.publish_job(args, client)
+    assert ("put", key) not in client.writes
+    assert client.objects.get(key, {}).get("body") == replacement
+    del before[key]
+    assert {k: v for k, v in client.objects.items() if k != key} == before
+    assert not comments
+
+
+@pytest.mark.parametrize("key", [f"{ROOT}/history/history.json", f"{ROOT}/index.html", f"{ROOT}/latest/index.html"])
 def test_partial_publication_restores_previous_trends(publication, key):
     args, client, _, comments = publication
     trend = f"{ROOT}/history/history.json"
     client.add(trend, b'"previous trend"', ContentType="application/json",
                CacheControl="no-store", Metadata={"owner": "original"})
     before = deepcopy(client.objects[trend])
-    client.add(f"{ROOT}/latest/index.html", b"old redirect")
+    alias = f"{ROOT}/latest/index.html"
+    client.add(alias, b"old redirect", ContentType="text/html", CacheControl="no-store",
+               Metadata={"owner": "original"}, WebsiteRedirectLocation="/old/")
+    redirect = deepcopy(client.objects[alias])
     client.add("archive/index.html", b"old index")
     client.fail_after_write = True
     client.fail_key = key
@@ -1860,7 +2015,7 @@ def test_partial_publication_restores_previous_trends(publication, key):
     assert client.objects[trend] == before
     assert client.reads.count(trend) == 1
     assert f"{ROOT}/job_2/index.html" in client.objects
-    assert client.objects[f"{ROOT}/latest/index.html"]["body"] == b"old redirect"
+    assert client.objects[alias] == redirect
     assert client.objects["archive/index.html"]["body"] == b"old index"
     assert not comments
 
@@ -1884,7 +2039,7 @@ def test_failed_retry_finishes_rollback_before_releasing_navigation_lock(publica
     monkeypatch.setattr(client, "delete_object", unlock)
     with pytest.raises(RuntimeError, match="lost upload response"):
         s3.publish_job(args, client)
-    assert observed == [[b"existing report", b'"previous trend"', b"existing navigation"]]
+    assert observed == [[b"<html>new report</html>", b'"previous trend"', b"existing navigation"]]
 
 
 def test_failed_s3_commit_never_exports_a_report(publication):
@@ -1995,6 +2150,7 @@ def test_refresh_during_retry_cannot_observe_uncommitted_report_dates(publicatio
         nonlocal refreshed
         if kwargs["Key"] == PARENT_LOCK and not refreshed:
             refreshed = True
+            assert client.objects[f"{ROOT}/job_3/.modified_at"]["body"].startswith(b"2003")
             plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
                                                  public_title=args.public_title, output_dir="refresh"), client)
             # An older writer can still submit a preview while this group is locked.
@@ -2007,7 +2163,7 @@ def test_refresh_during_retry_cannot_observe_uncommitted_report_dates(publicatio
     with pytest.raises(RuntimeError, match="interrupted upload"):
         s3.publish_job(args, client)
     assert refreshed
-    assert client.objects[f"{ROOT}/job_3/.modified_at"]["body"].startswith(b"2003")
+    assert not client.objects[f"{ROOT}/job_3/.modified_at"]["body"].startswith(b"2003")
     assert b"job_4/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
     metadata = client.objects[f"{ROOT}/index.html"]["body"]
     assert embedded(metadata)["latest"]["path"] == "job_4"
@@ -2100,6 +2256,9 @@ def test_gitlab_legacy_history_is_batched_and_report_link_is_exported(publicatio
         client.objects[f"{ROOT}/.history/{name}"] = client.objects.pop(key)
     s3.publish_job(args, client)
     assert restored == ["previous trend"]
+    assert {cmd[-2] for cmd in client.batches[0]} == {
+        f"s3://reports/{ROOT}/.history/{name}.json" for name in ("history", "obsolete")
+    }
     assert client.objects[f"{ROOT}/.history/history.json"]["body"] == b'"previous trend"'
     assert "job_3" in embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]
     assert "ALLURE_REPORT_ID=3" in gitlab_adapter.DOTENV_FILE.read_text()
@@ -2288,7 +2447,10 @@ def test_registration_cannot_overlap_an_existing_namespace(publication, monkeypa
     assert client.objects == before
 
 
-@pytest.mark.parametrize("nested", ["job_5/index.html", "job_5/app.js", "2026-03-01_00-00-00/data/tmp"])
+@pytest.mark.parametrize("nested", [
+    "job_5/index.html", "job_5/app.js", "2026-03-01_00-00-00/data/tmp",
+    "branch/job_5/index.html", "plugins/job_5/index.html", "dev/project/branch/2026-03-01_00-00-00/data/tmp",
+])
 def test_s3_retry_cannot_prune_an_old_namespace_with_a_snapshot_name(publication, nested):
     args, client, _, _ = publication
     client.add(f"{ROOT}/job_3/index.html", b"legacy navigation")
@@ -2299,7 +2461,22 @@ def test_s3_retry_cannot_prune_an_old_namespace_with_a_snapshot_name(publication
     assert client.objects == before
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_retry_accepts_plugin_assets_named_like_jobs(publication, published):
+    args, client, _, _ = publication
+    if published:
+        s3.publish_job(args, client)
+    plugin = f"{ROOT}/job_3/plugins/job_status/plugin.js"
+    client.add(plugin, b"old plugin")
+    args.public_dir = "retry"
+    s3.publish_job(args, client)
+    assert plugin not in client.objects
+    assert f"{ROOT}/job_3/index.html" in client.objects
+
+
 def test_direct_retry_uses_the_marker_when_index_lacks_the_id(publication, monkeypatch):
+    from unittest.mock import Mock
+
     args, client, _, _ = publication
     args.provider = "gitlab"
     monkeypatch.setenv("ALLURE_REPORT_NAME_FORMAT", "datetime")
@@ -2309,9 +2486,15 @@ def test_direct_retry_uses_the_marker_when_index_lacks_the_id(publication, monke
     page = client.objects[key]["body"]
     client.add(key, page.replace(b',"report_id":"3"', b""))
     assert "report_id" not in embedded(client.objects[key]["body"])["reports"][name]
+    head = Mock(wraps=client.head_object)
+    monkeypatch.setattr(client, "head_object", head)
     args.public_dir = "retry"
     s3.publish_job(args, client)
     assert json.loads(gitlab_adapter.OUTPUT_FILE.read_text())["report_name"] == name
+    entry = f"{ROOT}/{name}/index.html"
+    checks = [call.kwargs for call in head.call_args_list if call.kwargs["Key"] == entry]
+    assert len(checks) == 2
+    assert "IfMatch" not in checks[0] and "IfMatch" in checks[1]
 
 
 def test_warm_gitlab_publish_skips_legacy_dated_reports_without_ids(publication, monkeypatch):
@@ -2333,30 +2516,21 @@ def test_warm_gitlab_publish_skips_legacy_dated_reports_without_ids(publication,
     assert not any(key.startswith(prefix) for key, _ in client.listings)
 
 
-def test_live_retry_cannot_remove_an_added_attachment(publication):
-    args, client, _, _ = publication
-    s3.publish_job(args, client)
-    key = f"{ROOT}/job_3/data/attachments/deadbeef.log"
-    client.add(key, b"private upload")
-    args.public_dir = "retry"
-    before = deepcopy(client.objects)
-    client.writes.clear()
-    with pytest.raises(ValueError, match="Changed report file set"):
-        s3.publish_job(args, client)
-    assert before == client.objects
-    assert not any(key.startswith(ROOT + "/") for _, key in client.writes)
-
-
-@pytest.mark.parametrize("marker", [None, b"2025-01-01T00:00:00Z\n"])
-def test_retry_refuses_to_prune_unverified_legacy_files_before_upload(publication, marker):
+@pytest.mark.parametrize("marker", [None, b"2025-01-01T00:00:00Z\n", b"2025-01-01T00:00:00Z\n\nfiles_sha256=stale\n"])
+def test_retry_prunes_leftovers_only_inside_the_owned_report(publication, marker):
     args, client, _, _ = publication
     prefix = f"{ROOT}/job_3/"
-    client.add(prefix + "index.html", b"legacy report")
-    client.add(prefix + "data/attachments/deadbeef.log", b"private upload")
+    client.add(prefix + "index.html", b"previous report")
     if marker is not None:
         client.add(prefix + ".modified_at", marker)
-    before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="files_sha256"):
-        s3.publish_job(args, client)
-    assert client.objects == before
-    assert not any(key.startswith(ROOT + "/") for _, key in client.writes)
+    leftover = prefix + "data/attachments/job_5/obsolete.log"
+    other = f"{ROOT}/job_30/data/attachments/obsolete.log"
+    client.add(leftover, b"interrupted upload")
+    client.add(other, b"keep")
+
+    s3.publish_job(args, client)
+
+    assert leftover not in client.objects
+    assert client.objects[other]["body"] == b"keep"
+    assert client.writes.index(("put", f"{ROOT}/index.html")) < client.writes.index(("delete", leftover))
+    assert b"files_sha256=" not in client.objects[prefix + ".modified_at"]["body"]

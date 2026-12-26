@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
@@ -26,8 +26,8 @@ from ci_adapter import env_or, output_file_path, report_group, report_name as jo
 import generate_index as gui
 import s3_cleanup as retention
 from s3_transfer import HTML_HEADERS, ReportTransfers
-from s3_tree import (GROUP_LOCKS, LOCK_DIR, LOCK_NAME, IndexChanged, MAX_NAVIGATION_BYTES, MAX_TIMESTAMP_BYTES, SparseTree,
-                     directory_listing, head_if_present, inventory, listing_version, relative_key)
+from s3_tree import (GROUP_LOCKS, LOCK_DIR, LOCK_NAME, IndexChanged, MAX_NAVIGATION_BYTES, SparseTree,
+                     directory_listing, head_if_present, inventory, relative_key)
 
 PARENT_LOCK = LOCK_DIR + "/parents"
 BACKUP_HEADERS = ("ContentType", "CacheControl", "ContentEncoding", "ContentDisposition",
@@ -619,41 +619,26 @@ def transfer_files(operation, files) -> None:
 
 
 @contextmanager
-def protect_files(client, bucket, prefix, previous, files, transfers, backup, *, navigation=None):
-    """Restore the replaced files if a transfer fails, including lost responses."""
-    headers = {}
-
-    def save(key):
-        if previous is None:
-            folder = Path(key).parent
-            cached = navigation.listings.get(folder, ({},))[0].get(gui.INDEX_FILENAME)
-            meta = navigation.page_headers.get((prefix + key, cached["ETag"])) if cached else None
-            if meta is None:
-                meta = head_if_present(client, bucket, prefix + key)
+def protect_files(client, bucket, prefix, headers, files, transfers, backup, *, navigation=None):
+    """Restore shared history or navigation, including writes whose response was lost."""
+    def save_page(key):
+        path = backup / key
+        folder = Path(key).parent
+        cached = navigation.listings.get(folder, ({},))[0].get(gui.INDEX_FILENAME)
+        # A refresh can replace the index after preflight. Reuse only the exact version.
+        version = (prefix + key, cached["ETag"]) if cached else None
+        if version in navigation.page_headers:
+            meta = navigation.page_headers[version]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(navigation.navigation_bytes[version])
+        else:
+            meta = transfers.download_backup(prefix + key, path, cached)
             if meta is None:
                 return
-        else:
-            meta = client.head_object(Bucket=bucket, Key=prefix + key, IfMatch=previous[key]["ETag"])
         headers[key] = {k: meta[k] for k in BACKUP_HEADERS if k in meta}
-        path = backup / key
-        if navigation is not None and not path.is_file():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            # A refresh can replace the JSON after preflight. Reuse only the exact version.
-            data = navigation.navigation_bytes.get((prefix + key, meta["ETag"])) if navigation else None
-            if data is None:
-                client.download_file(bucket, prefix + key, str(path), Config=transfers.config)
-            else:
-                path.write_bytes(data)
 
-    transfer_files(save, files if previous is None else files & previous.keys())
-    if previous is not None:
-        transfers.copy_files(backup, prefix, [k for k in headers if not (backup / k).is_file()], upload=False)
-        # Reuse the rollback copy before any writes. Unfinished first uploads
-        # have no entry page and can still be completed by the same job ID.
-        if gui.INDEX_FILENAME in previous and previous.keys() - files:
-            marker = backup / gui.MODIFIED_AT_FILENAME
-            if not marker.is_file() or not retention.verify_file_set(previous, prefix, marker.read_text(encoding="utf-8")):
-                raise ValueError(f"Cannot prune {prefix} without files_sha256. Inspect the previous snapshot")
+    if navigation is not None:
+        transfer_files(save_page, files)
     try:
         yield
     except Exception:
@@ -739,17 +724,22 @@ def publish_job(args, client=None, credentials=None) -> None:
     report_name = job_report_name(provider.job_id())
 
     def restore_history(scope, objects):
-        source = scope
         files = [key for key in objects if key and not key.endswith("/")]
         if not files:
-            source = (group / ".history").as_posix()
-            files = list(inventory(client, bucket, prefix + source + "/"))
+            legacy = prefix + (group / ".history").as_posix() + "/"
+            transfers.copy_files(public / scope, legacy, inventory(client, bucket, legacy), upload=False)
+            return {}
 
-        transfers.copy_files(public / scope, prefix + source + "/", files, upload=False)
-        # Allure replaces history during generation. Keep the original bytes
-        # for rollback, never treating a legacy import as an existing object.
-        if source == scope:
-            shutil.copytree(public / scope, backup / "history")
+        # Keep the original bytes and headers together. Allure replaces its local copy.
+        headers = {}
+
+        def download(key):
+            meta = transfers.download_backup(prefix + scope + "/" + key, backup / "history" / key, objects[key])
+            headers[key] = {k: meta[k] for k in BACKUP_HEADERS if k in meta}
+
+        transfer_files(download, files)
+        shutil.copytree(backup / "history", public / scope)
+        return headers
 
     def upload(path):
         transfers.upload(path, prefix + path.relative_to(public).as_posix())
@@ -761,7 +751,8 @@ def publish_job(args, client=None, credentials=None) -> None:
             os.environ.setdefault(gui.SHOW_INTRO_ENV, "false")
             gui.PUBLIC_TITLE = args.public_title
             for folder in sorted(tree.force, key=lambda value: len(value.parts), reverse=True):
-                gui.index_folder(public / folder, root=public, default_ns=tree.defaults.get(folder, ""))
+                gui.index_folder(public / folder, root=public, default_ns=tree.defaults.get(folder, ""),
+                                 cached_reports=tree.retained if folder == group else None)
             missing = tree.missing_navigation()
         finally:
             gui.PUBLIC_TITLE = previous_title
@@ -790,7 +781,7 @@ def publish_job(args, client=None, credentials=None) -> None:
                 return upload(path)
             put_index(path, tree.listings[folder][0].get(gui.INDEX_FILENAME))
 
-        with protect_files(client, bucket, prefix, None, keys, transfers, backup / "navigation", navigation=tree):
+        with protect_files(client, bucket, prefix, {}, keys, transfers, backup / "navigation", navigation=tree):
             transfer_files(publish_page, pages)
             create_missing_pages(tree, missing)
         # A failed sidecar cleanup must not roll back an already linked report.
@@ -808,16 +799,11 @@ def publish_job(args, client=None, credentials=None) -> None:
                     verify_index(client, bucket, tree.key(folder, gui.INDEX_FILENAME), path)
                     client.delete_object(Bucket=bucket, Key=key, IfMatch=item["ETag"])
 
+    def delete_files(scope, objects, names):
+        def delete(name):
+            client.delete_object(Bucket=bucket, Key=prefix + scope + "/" + name, IfMatch=objects[name]["ETag"])
 
-    def delete(item):
-        key, etag = item
-        client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=etag)
-
-    def prune(key, objects):
-        current = {path.relative_to(public / key).as_posix()
-                   for path in (public / key).rglob("*") if path.is_file()}
-        transfer_files(delete, ((key + "/" + name, objects[name]["ETag"])
-                                for name in sorted(objects.keys() - current)))
+        transfer_files(delete, sorted(names))
 
     history_scope = (group / "history").as_posix()
     with TemporaryDirectory() as directory, publish_lock(client, bucket, prefix, group=group):
@@ -838,15 +824,25 @@ def publish_job(args, client=None, credentials=None) -> None:
             provider.job_id(), getattr(args, "report_name_format", None) or env_or("ALLURE_REPORT_NAME_FORMAT", "job"),
             os.environ.get("ALLURE_UPSTREAM_SHA", ""),
         )
-        tree.preflight()
+        indexed = tree.preflight()
         scope = (group / report_name).as_posix()
         scopes = [history_scope, scope]
         previous = {key: inventory(client, bucket, prefix + key + "/", include_markers=True)
                     for key in scopes}
-        if any(gui.report_name(Path(key.split("/", 1)[0])) or key.split("/", 1)[1] == gui.INDEX_FILENAME
-               for key in previous[scope] if "/" in key):
-            raise ValueError(f"Cannot replace a namespace with a report: {scope}")
-        restore_history(history_scope, previous[history_scope])
+        # Legacy namespaces can lack intermediate indexes. Look for report
+        # directories at any depth outside the report's own data directories.
+        for key in previous[scope]:
+            *parents, filename = key.split("/")
+            if not parents:
+                continue
+            # A plugin may be named job_* even before the report summary is uploaded.
+            if parents[0] == "plugins" and filename != gui.INDEX_FILENAME:
+                continue
+            if ((len(parents) == 1 and filename == gui.INDEX_FILENAME)
+                    or (parents[0] not in {"data", "widgets", "history"}
+                        and any(gui.report_name(Path(part)) for part in parents))):
+                raise ValueError(f"Cannot replace a namespace with a report: {scope}")
+        history_headers = restore_history(history_scope, previous[history_scope])
         provider.build_report(public_dir=public, base_url=public_url,
                               public_title=args.public_title, skip_index=True,
                               snapshot_name="" if report_name.startswith("job_") else report_name)
@@ -854,53 +850,60 @@ def publish_job(args, client=None, credentials=None) -> None:
         snapshot = Path(result["snapshot_dir"])
         if snapshot != public / group / report_name or not (snapshot / "index.html").is_file():
             raise RuntimeError("Core did not produce a report inside the public tree")
-        try:
-            tree.check_unchanged()
-        except IndexChanged:
-            # A sibling may still be filling a missing legacy index. Distinguish
-            # that transient state from an unmanaged edit before uploading.
-            with publish_lock(client, bucket, prefix, name=PARENT_LOCK):
+        if not indexed:
+            try:
                 tree.check_unchanged()
-        for key, objects in previous.items():
-            current = inventory(client, bucket, prefix + key + "/", include_markers=True)
-            if fingerprint(current) != fingerprint(objects):
-                raise RuntimeError("S3 report/history changed during generation; refusing to publish")
+            except IndexChanged:
+                # A sibling may still be filling a missing legacy index. Distinguish
+                # that transient state from an unmanaged edit before uploading.
+                with publish_lock(client, bucket, prefix, name=PARENT_LOCK):
+                    tree.check_unchanged()
+            for key, objects in previous.items():
+                current = inventory(client, bucket, prefix + key + "/", include_markers=True)
+                if fingerprint(current) != fingerprint(objects):
+                    raise RuntimeError("S3 report/history changed during generation; refusing to publish")
 
         files = {path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*") if path.is_file()}
-        # Reuse the marker already uploaded for this snapshot. No extra S3 object.
-        marker = snapshot / gui.MODIFIED_AT_FILENAME
-        with marker.open("a", encoding="utf-8") as stream:
-            stream.write(f"\nfiles_sha256={retention.file_set_digest(files)}\n")
         history = public / history_scope
         trends = {path.relative_to(history).as_posix() for path in history.rglob("*") if path.is_file()}
         # On exit, undo failed writes first, unlock navigation, then prune
         # files superseded by this retry. Unlock and cleanup errors cannot undo a committed report.
         with ExitStack() as cleanup, ExitStack() as navigation:
-            with protect_files(client, bucket, prefix + scope + "/", previous[scope],
-                               files, transfers, backup / "snapshot"):
+            live = gui.INDEX_FILENAME in previous[scope]
+            try:
                 # A live retry remains visible to a concurrent navigation refresh.
                 # Commit the fields it reads together with the entry page.
                 assets = files - {gui.INDEX_FILENAME}
                 deferred = set()
-                if gui.INDEX_FILENAME in previous[scope]:
+                if live:
                     deferred = assets & {gui.MODIFIED_AT_FILENAME, gui.SUMMARY_FILENAME}
                 transfers.copy_files(snapshot, prefix + scope + "/", assets - deferred, upload=True)
-                with protect_files(client, bucket, prefix + history_scope + "/", previous[history_scope],
+                with protect_files(client, bucket, prefix + history_scope + "/", history_headers,
                                    trends, transfers, backup / "history"):
                     transfers.copy_files(history, prefix + history_scope + "/", trends, upload=True)
                     if not deferred:
                         upload(snapshot / gui.INDEX_FILENAME)
                     if Path() in tree.force:
                         navigation.enter_context(publish_lock(client, bucket, prefix, name=PARENT_LOCK))
-                    tree.restore()
+                    if not indexed:
+                        tree.restore()
+                    gui.validate_namespace(public, group)
                     if deferred:
                         for key in deferred:
                             upload(snapshot / key)
                         upload(snapshot / gui.INDEX_FILENAME)
                     publish_navigation(tree)
+            except Exception:
+                # A new report must stay out of subsequent listings. An existing
+                # report is repaired by re-running the same publication.
+                if not live:
+                    uploaded = inventory(client, bucket, prefix + scope + "/")
+                    created = (uploaded.keys() & files) - previous[scope].keys()
+                    delete_files(scope, uploaded, created)
+                raise
 
-            cleanup.callback(prune, scope, previous[scope])
-            cleanup.callback(prune, history_scope, previous[history_scope])
+            cleanup.callback(delete_files, scope, previous[scope], previous[scope].keys() - files)
+            cleanup.callback(delete_files, history_scope, previous[history_scope], previous[history_scope].keys() - trends)
 
     if args.provider == "github":
         provider.write_outputs(public)
@@ -972,16 +975,15 @@ def cleanup(args, client):
         return True
 
     def remove(path, files):
-        # A partial deletion must not look like a legacy report on the next run.
+        # Keep each entry page until its assets have been deleted.
         for key in sorted(files, key=lambda k: (k == gui.INDEX_FILENAME, k == gui.MODIFIED_AT_FILENAME)):
             client.delete_object(Bucket=bucket, Key=path + key, IfMatch=files[key]["ETag"])
 
     def prepare_page(work, path, folder, record, children):
+        if record["reports"]:
+            return retention.render(Path(work), folder, record, children, set())
         live = {name for name in children if head_if_present(client, bucket, path + name + "/index.html")}
-        if record["reports"] and live != children:
-            raise ValueError(f"Incomplete retained report in {path}. Run targeted refresh-gui")
-        aliases = {name for name in live if name not in record["reports"]
-                   and head_if_present(client, bucket, path + name + "/latest/index.html")}
+        aliases = {name for name in live if head_if_present(client, bucket, path + name + "/latest/index.html")}
         return retention.render(Path(work), folder, record, live, aliases)
 
     def update_alias(path, folder, files, page):
@@ -1033,46 +1035,49 @@ def cleanup(args, client):
                     files["latest/index.html"] = item
             return empty, (path, parent, files, record, folders - gui.HIDDEN_INDEX_ENTRIES)
 
+    # A preview or a no-op cleanup needs only the namespace index.
+    try:
+        response = client.get_object(Bucket=bucket, Key=base + "index.html")
+    except ClientError as error:
+        if error.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+            if args.apply and not any(listing(base)):
+                return  # A previous cleanup already removed the whole namespace.
+            raise ValueError(f"Missing index in {base}. Run targeted refresh-gui") from error
+        raise
+    with closing(response["Body"]) as stream:
+        raw = gui.read_inline(stream)
+    if raw is not None:
+        record = retention.validate_navigation(json.loads(raw))
+        index_etag = response["ETag"]
+    else:
+        # Legacy metadata lives in a separate object. Recheck both under the lock.
+        record = navigation(base, listing(base)[0])
+        index_etag = None
+    candidates = retention.select_expired(record, None, cutoff)
+    if not args.apply or not candidates:
+        for name in candidates:
+            print(f"Candidate: {scope}{name}")
+        return
+
     with ExitStack() as locks:
-        if args.apply:
-            locks.enter_context(publish_lock(client, bucket, prefix, group=group))
+        locks.enter_context(publish_lock(client, bucket, prefix, group=group))
         files, folders = listing(base)
-        record = navigation(base, files)
         children = folders - {"history", ".history", "latest"}
         if any(not (name.startswith("job_") or gui.report_datetime(Path(name))) for name in children):
             print(f"WARNING: skipping mixed namespace {scope}", file=sys.stderr)
             return
-        candidates = retention.select_expired(record, folders, cutoff)
-        if not args.apply:
-            for name in candidates:
-                print(f"Candidate: {scope}{name}")
+        # A publisher can finish between the first GET and the lock.
+        if (index_etag is None or files.get("index.html", {}).get("ETag") != index_etag
+                or gui.NAVIGATION_METADATA_FILENAME in files):
+            record = navigation(base, files)
+            candidates = retention.select_expired(record, None, cutoff)
+        if not candidates:
             return
 
-        reports = {}
-        for name in candidates:
-            items = contents(base + name + "/")
-            if not {gui.INDEX_FILENAME, gui.SUMMARY_FILENAME} <= items.keys():
-                raise ValueError(f"Incomplete report: {name}. Restore the snapshot before retrying cleanup")
-            marker = items.get(gui.MODIFIED_AT_FILENAME)
-            if not marker:
-                print(f"WARNING: keeping {scope}{name} without .modified_at", file=sys.stderr)
-                continue
-            if marker["Size"] > MAX_TIMESTAMP_BYTES:
-                raise ValueError(f"Oversized report marker: {name}")
-            raw = checked_read(base + name + "/" + gui.MODIFIED_AT_FILENAME, marker).decode()
-            if not retention.verify_file_set(items, name, raw):
-                print(f"WARNING: keeping {scope}{name} without files_sha256", file=sys.stderr)
-                continue
-            row = record["reports"][name]
-            if (raw.partition("\n")[0].strip() != row["modified_at"]
-                    or gui.report_id_from_marker(raw) != row.get("report_id", "")):
-                raise ValueError(f"Stale report metadata for {name}. Run targeted refresh-gui")
-            reports[name] = items
-            print(f"Expired: {scope}{name}")
-        if not reports:
-            return
-
-        remaining = children - reports.keys()
+        # A previous attempt may have deleted some expired prefixes before
+        # updating the index. All other prefixes must still match.
+        retention.check_reports(record, folders.union(candidates))
+        remaining = children.difference(candidates)
         if not remaining:
             locks.enter_context(publish_lock(client, bucket, prefix, name=PARENT_LOCK))
         owned = files.copy()
@@ -1080,24 +1085,22 @@ def cleanup(args, client):
         if not managed(base, owned, services):
             raise ValueError(f"Unknown objects in {scope}, refusing removal")
         if remaining:
-            if listing_version(listing(base)) != listing_version((files, folders)):
-                raise RuntimeError(f"Namespace changed during cleanup: {scope}")
-            for name, items in reports.items():
-                if fingerprint(items) != fingerprint(contents(base + name + "/")):
-                    raise RuntimeError(f"Report changed during cleanup: {name}")
             survivor = base, group, owned, record, remaining
         else:
             empty, survivor = parent_plan()
-            expected = {name + "/" + key: item for name, items in reports.items() for key, item in items.items()}
-            if fingerprint(contents(base)) != fingerprint(owned | expected):
-                raise RuntimeError(f"Namespace changed during cleanup: {scope}")
         path, folder, pages, state, live = survivor
         work = locks.enter_context(TemporaryDirectory())
         page = prepare_page(work, path, folder, state, live)
-        # Repair stale redirects first. Keep the old table if removal fails.
+        for name in candidates:
+            if name in children:
+                report = base + name + "/"
+                remove(report, contents(report))
+                print(f"Expired: {scope}{name}")
+
+        # Keep the old namespace index as the retry list until all reports
+        # are gone and the surviving page has been published.
         update_alias(path, folder, pages, page)
-        for name, items in reports.items():
-            remove(base + name + "/", items)
+        update_index(path, pages, page)
         if not remaining:
             remove(base, owned)
             if contents(base):
@@ -1108,7 +1111,6 @@ def cleanup(args, client):
                 remove(parent, managed_files)
                 if contents(parent):
                     raise RuntimeError(f"Parent no longer empty: {parent}")
-        update_index(path, pages, page)
 
 
 def parser() -> argparse.ArgumentParser:

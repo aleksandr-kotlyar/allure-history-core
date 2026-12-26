@@ -133,6 +133,7 @@ class SparseTree:
         self.metadata_etags = {}
         self.navigation_bytes = {}
         self.rows = {}
+        self.retained = {}
         self.page_headers = {}
         self.defaults = {}
         self.cache_folders = set()
@@ -303,24 +304,30 @@ class SparseTree:
         rows = self.read_rows(folder)
         entries = {}
         for name in folders - gui.HIDDEN_INDEX_ENTRIES:
+            # Publication inventories its own target and renders the generated row.
+            if folder == self.group and name == self.report_name:
+                continue
             if folder / name in self.force:
                 entries[name] = None
             elif (name in rows or not (name.startswith("job_") or DATED_REPORT.fullmatch(name))
                   or self.has_entry_page(folder / name)):
                 entries[name] = rows.get(name)
-        if folder != self.group:
-            return entries
-
-        if entries.pop(self.report_name, None) is not None:
-            self.has_entry_page(folder / self.report_name)
         return entries
 
-    def preflight(self) -> None:
-        """Check mutable entries and record versions for uncached reports."""
-        if self.group not in self.listings:
-            self.list_folder(self.group)
+    def preflight(self) -> bool:
+        """Reuse a complete, locked namespace index. Otherwise prepare live discovery."""
         files, folders = self.listings[self.group]
-        if not self.read_rows(self.group) and not (
+        rows = self.read_rows(self.group)
+        if (rows and rows.keys() == folders - gui.HIDDEN_INDEX_ENTRIES
+                and not files.keys() - gui.HIDDEN_INDEX_ENTRIES
+                and all(gui.report_name(Path(name)) for name in rows)):
+            self.retained = {name: row for name, row in rows.items() if name != self.report_name}
+            return True
+
+        # Dated reports missing from the index were already checked during selection.
+        if self.report_name in folders and self.report_name not in rows and self.report_name.startswith(gui.JOB_PREFIX):
+            self.has_entry_page(self.group / self.report_name)
+        if not rows and not (
                 gui.INDEX_FILENAME in files and gui.LATEST_DIRNAME in folders
                 and self.has_entry_page(self.group / gui.LATEST_DIRNAME)):
             # An existing legacy page and its redirect also prove registration.
@@ -333,7 +340,6 @@ class SparseTree:
             folder = self.group / name
             files, _, is_report = self.list_folder(folder)
             # For retained jobs the listing now guards both entry and timestamp.
-            # Keep the separate ETags for live retries.
             entry = self.key(folder, gui.INDEX_FILENAME)
             if self.metadata_etags.pop(entry) != files.get(gui.INDEX_FILENAME, {}).get("ETag"):
                 raise RuntimeError(f"S3 report changed during selection: {entry}")
@@ -346,6 +352,7 @@ class SparseTree:
                     if summary.get("ContentLength", summary.get("Size", 0)) > MAX_SUMMARY_BYTES:
                         raise ValueError(f"S3 navigation metadata is too large: {key}")
                     self.metadata_etags[key] = summary["ETag"]
+        return False
 
     def check_index(self, folder: Path, before: dict, current: dict) -> None:
         page = current.get(gui.INDEX_FILENAME)
@@ -379,10 +386,6 @@ class SparseTree:
             if folder in before:
                 self.check_index(folder, before[folder][0], self.listings[folder][0])
 
-        # New groups are restored under the structural lock, after any
-        # concurrent parent or child registration has become visible.
-        gui.validate_namespace(self.public, self.group)
-
     def restore_folder(self, folder: Path) -> None:
         local = self.public / folder
         local.mkdir(parents=True, exist_ok=True)
@@ -413,6 +416,10 @@ class SparseTree:
         for name, row in sorted(self.visible_entries(folder).items()):
             if row is None:
                 self.restore_folder(folder / name)
+            elif folder == self.group:
+                if name in files:
+                    raise ValueError(f"Conflicting S3 file and report prefix at {folder / name}")
+                self.retained[name] = row
             else:
                 restore_row(local / name, row)
 

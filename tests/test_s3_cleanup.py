@@ -3,11 +3,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 import json
 
+from botocore.exceptions import ClientError
 import pytest
 
 import generate_index as gui
 import s3_adapter as s3
-from s3_cleanup import file_set_digest
 from tests.test_s3_adapter import MemoryS3
 from tests.test_s3_publish import embedded, publication
 
@@ -60,8 +60,7 @@ def seed(tmp_path, dates=(OLD,), sibling=False):
             (report / "widgets").mkdir(parents=True)
             (report / "widgets/summary.json").write_text('{"statistic":{"total":1}}')
             (report / "index.html").write_text("<html>Allure report</html>")
-            digest = file_set_digest({"index.html", "widgets/summary.json", ".modified_at"})
-            (report / ".modified_at").write_text(f"{date}\n\nfiles_sha256={digest}\n")
+            (report / ".modified_at").write_text(f"{date}\n")
         (base / "history").mkdir()
         (base / "history/history.json").write_text("{}")
         (base / ".modified_at").write_text(OLD)
@@ -92,10 +91,49 @@ def test_preview_lists_candidates_from_namespace_index_without_report_requests(t
     capsys.readouterr()
     clean(client, apply=False)
     output = capsys.readouterr()
-    assert client.listings == [(ROOT, "/")]
+    assert not client.listings
     assert client.reads == [ROOT + "index.html"]
     assert not client.writes
     assert output.out.splitlines() == sorted(f"Candidate: {GROUP}/job_{i}" for i in range(1, 101))
+
+
+def test_cleanup_without_expired_rows_only_reads_the_index(tmp_path, monkeypatch):
+    client = seed(tmp_path, ("2026-03-01T00:00:00Z",))
+    # Legacy namespace markers can be stale even while reports are active.
+    assert client.objects[ROOT + ".modified_at"]["body"] == OLD.encode()
+    monkeypatch.setattr(client, "head_object", lambda **_: pytest.fail("Unexpected HEAD"))
+    clean(client)
+    assert client.reads == [ROOT + "index.html"]
+    assert not client.listings and not client.writes
+
+
+def test_cleanup_rechecks_index_changed_before_lock(tmp_path, monkeypatch):
+    client = seed(tmp_path)
+    page = ROOT + "index.html"
+    put = client.put_object
+
+    def publish_before_lock(**kwargs):
+        if kwargs["Key"].endswith("/groups/" + GROUP):
+            for key in (page, ROOT + "job_1/.modified_at"):
+                client.add(key, client.objects[key]["body"].replace(OLD.encode(), b"2026-03-01T00:00:00Z"))
+        return put(**kwargs)
+
+    monkeypatch.setattr(client, "put_object", publish_before_lock)
+    clean(client)
+    assert client.reads == [page, page]
+    assert not any(key.startswith(ROOT) for _, key in client.writes)
+    assert ROOT + "job_1/index.html" in client.objects
+
+
+def test_cleanup_renders_retained_reports_directly_from_the_index(tmp_path):
+    client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z", "2026-02-01T00:00:00Z"))
+    page = ROOT + "index.html"
+    record = embedded(client.objects[page]["body"])
+    retained = {"job_2", "job_3"}
+    result = s3.retention.render(tmp_path / "output", Path(GROUP), record, retained, set())
+    assert {p.name for p in result.parent.iterdir()} == {"latest", "index.html"}
+    assert embedded(result.read_bytes())["reports"] == {k: record["reports"][k] for k in retained}
+    assert (result.parent / "latest/index.html").read_bytes() == client.objects[ROOT + "latest/index.html"]["body"]
 
 
 def test_partial_cleanup_only_changes_local_index_and_expired_files(tmp_path, capsys):
@@ -108,17 +146,14 @@ def test_partial_cleanup_only_changes_local_index_and_expired_files(tmp_path, ca
     assert all(not key.startswith(ROOT + "job_1/") for key in client.objects)
     assert all(client.objects[key] == value for key, value in before.items()
                if key != page and not key.startswith(ROOT + "job_1/"))
+    assert client.reads.count(page) == 1
     assert all(key.startswith(ROOT) for key in client.reads)
     assert all(key.startswith(ROOT) for key, _ in client.listings)
 
 
-@pytest.mark.parametrize("extra", ["foreign.bin", "latest/unknown", "job_1/custom.txt", "history/unknown",
-                                    ".history/data", "job_1/.partial", "job_1/widgets/.partial",
-                                    "job_1/data/attachments/deadbeef.log.part",
-                                    "job_1/data/attachments/20260101.csv.partial",
-                                    "job_1/data/private.csv", "job_1/data/attachments/personal.txt",
-                                    "job_1/history/unknown.json", "job_2/index.html", "job_1/"])
-def test_foreign_or_unfinished_upload_prevents_removal(tmp_path, extra):
+@pytest.mark.parametrize("extra", ["foreign.bin", "latest/unknown", "history/unknown",
+                                    ".history/data", "job_2/index.html"])
+def test_objects_outside_indexed_reports_prevent_namespace_removal(tmp_path, extra):
     client = seed(tmp_path)
     client.add(ROOT + extra, b"preserve")
     before = deepcopy(client.objects)
@@ -127,14 +162,26 @@ def test_foreign_or_unfinished_upload_prevents_removal(tmp_path, extra):
     assert client.objects == before
 
 
-@pytest.mark.parametrize("key", ["index.html", "job_1/index.html", "job_1/widgets/summary.json"])
-def test_missing_objects_stop_deletion(tmp_path, key):
+def test_missing_namespace_index_stops_deletion(tmp_path):
     client = seed(tmp_path)
-    del client.objects[ROOT + key]
+    del client.objects[ROOT + "index.html"]
     before = deepcopy(client.objects)
-    with pytest.raises((ValueError, RuntimeError)):
+    with pytest.raises(ValueError, match="Missing index"):
         clean(client)
     assert client.objects == before
+
+
+@pytest.mark.parametrize("extra", ["custom.txt", ".partial", "widgets/.partial", "data/log.part",
+                                   "data/attachments/personal.txt", "history/unknown.json", ""])
+def test_cleanup_owns_every_key_inside_the_exact_expired_prefix(tmp_path, extra):
+    client = seed(tmp_path, (OLD,) + ("2026-03-01T00:00:00Z",) * 9)
+    client.add(ROOT + "job_1/" + extra, b"owned")
+    keep = ROOT + "job_10/" + extra
+    client.add(keep, b"keep")
+    clean(client)
+    assert not any(key.startswith(ROOT + "job_1/") for key in client.objects)
+    assert client.objects[keep]["body"] == b"keep"
+    assert ROOT + "history/history.json" in client.objects
 
 
 def test_mixed_namespace_warns_and_skips(tmp_path, capsys):
@@ -200,7 +247,7 @@ def test_concurrent_replacement_or_late_file_survives(tmp_path, monkeypatch):
             client.add(ROOT + "job_1/index.html", b"new")
             client.add(ROOT + "job_1/late", b"late")
     monkeypatch.setattr(client, "paginate", paginate)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ClientError, match="PreconditionFailed"):
         clean(client)
     assert client.objects[ROOT + "job_1/index.html"]["body"] == b"new"
     assert ROOT + "job_1/late" in client.objects
@@ -302,22 +349,40 @@ def test_cleanup_accepts_report_dates_with_or_without_duplicate_index_dates(tmp_
     assert embedded(client.objects[key]["body"])["reports"] == {"job_2": record["reports"]["job_2"]}
 
 
-def test_partial_cleanup_refuses_incomplete_retained_report(tmp_path):
+def test_cleanup_skips_all_report_reads_and_lists_only_expired_prefixes_once(tmp_path, monkeypatch):
+    client = seed(tmp_path, (OLD, OLD) + ("2026-03-01T00:00:00Z",) * 100)
+    head = client.head_object
+
+    def track(**kwargs):
+        assert not kwargs["Key"].startswith(ROOT + "job_")
+        return head(**kwargs)
+
+    monkeypatch.setattr(client, "head_object", track)
+    clean(client)
+    assert not any(key.startswith(ROOT + "job_") for key in client.reads)
+    reports = [key for key, _ in client.listings if key.startswith(ROOT + "job_")]
+    assert reports == [ROOT + "job_1/", ROOT + "job_2/"]
+    assert client.listings.count((ROOT, "/")) == 1
+    assert len(embedded(client.objects[ROOT + "index.html"]["body"])["reports"]) == 100
+
+
+def test_missing_retained_prefix_still_stops_cleanup(tmp_path):
     client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
-    del client.objects[ROOT + "job_2/index.html"]
+    client.objects = {k: v for k, v in client.objects.items() if not k.startswith(ROOT + "job_2/")}
     before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="Incomplete retained"):
+    with pytest.raises(ValueError, match="refresh-gui"):
         clean(client)
-    assert before == client.objects
+    assert client.objects == before
 
 
-def test_partial_cleanup_repairs_stale_redirect_before_removing_target(tmp_path):
+def test_cleanup_deletes_reports_before_updating_redirect_and_index(tmp_path):
     client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
     key = ROOT + "latest/index.html"
     client.add(key, gui.REDIRECT_HTML_TEMPLATE.format(href="../job_1/").encode())
     clean(client)
     assert b"job_2/" in client.objects[key]["body"]
-    assert client.writes.index(("put", key)) < client.writes.index(("delete", ROOT + "job_1/index.html"))
+    last_delete = client.writes.index(("delete", ROOT + "job_1/index.html"))
+    assert last_delete < client.writes.index(("put", key)) < client.writes.index(("put", ROOT + "index.html"))
 
 
 def test_late_parent_validation_failure_does_not_remove_namespace(tmp_path):
@@ -361,17 +426,19 @@ def test_partial_cleanup_preserves_absolute_latest_after_refresh(tmp_path):
     assert client.objects[key]["body"] == body
 
 
-@pytest.mark.parametrize("stamp", ["2026-03-01T00:00:00Z", OLD + "\nreport_id=changed", ""])
-def test_cleanup_rejects_replaced_report_even_with_stable_listing(tmp_path, stamp):
+@pytest.mark.parametrize("marker", [None, b"", OLD.encode(), b"2026-03-01T00:00:00Z", b"files_sha256=invalid"])
+def test_only_the_index_decides_expiration(tmp_path, marker):
     client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
     key = ROOT + "job_1/.modified_at"
-    checksum = client.objects[key]["body"].splitlines()[-1]
-    client.add(key, stamp.encode() + b"\n" + checksum)
-    before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="refresh-gui"):
-        clean(client)
-    assert client.objects == before
-    assert ROOT + "job_2/.modified_at" not in client.reads
+    if marker is None:
+        del client.objects[key]
+    else:
+        client.add(key, marker)
+    client.add(ROOT + "job_2/.modified_at", OLD.encode())
+    clean(client)
+    assert not any(k.startswith(ROOT + "job_1/") for k in client.objects)
+    assert ROOT + "job_2/index.html" in client.objects
+    assert not any(k.startswith(ROOT + "job_") for k in client.reads)
 
 
 def test_first_failed_delete_keeps_the_old_index_retryable(tmp_path, monkeypatch):
@@ -431,65 +498,16 @@ def test_corrupt_default_stops_before_deleting_the_last_report(tmp_path):
     assert not any(key.startswith(ROOT) for _, key in client.writes)
 
 
-@pytest.mark.parametrize("apply", [False, True])
-@pytest.mark.parametrize("summary", [b'{"time":{"start":1}}', b'{"time":{"start":2000000000000}}', b'{"time":null}'])
-def test_markerless_snapshot_is_skipped_without_reading_summary(tmp_path, capsys, apply, summary):
-    client = seed(tmp_path)
-    del client.objects[ROOT + "job_1/.modified_at"]
-    client.add(ROOT + "job_1/widgets/summary.json", summary)
-    before = deepcopy(client.objects)
-    clean(client, apply=apply)
-    result = capsys.readouterr()
-    if apply:
-        assert "WARNING" in result.err and GROUP + "/job_1" in result.err
-    else:
-        assert not result.err and f"Candidate: {GROUP}/job_1" in result.out
-    assert "Expired:" not in result.out
-    assert ROOT + "job_1/widgets/summary.json" not in client.reads
-    assert before == client.objects
-    assert not any(key.startswith(ROOT) for _, key in client.writes)
-
-
-def test_skipped_snapshot_keeps_namespace_history_and_latest(tmp_path, capsys):
-    client = seed(tmp_path, (OLD, "2025-03-01T00:00:00Z"))
-    del client.objects[ROOT + "job_2/.modified_at"]
-    before = deepcopy(client.objects)
+@pytest.mark.parametrize("missing", ["index.html", "widgets/summary.json", ".modified_at"])
+def test_cleanup_finishes_partial_report_without_restoring_deleted_files(tmp_path, missing):
+    client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
+    del client.objects[ROOT + "job_1/" + missing]
     clean(client)
-    result = capsys.readouterr()
-    assert GROUP + "/job_2" in result.err and GROUP + "/job_2" not in result.out
     assert not any(k.startswith(ROOT + "job_1/") for k in client.objects)
     assert set(embedded(client.objects[ROOT + "index.html"]["body"])["reports"]) == {"job_2"}
-    assert all(client.objects[key] == value for key, value in before.items()
-               if key != ROOT + "index.html" and not key.startswith(ROOT + "job_1/"))
 
 
-def test_last_delete_failure_requires_a_complete_snapshot_before_retry(tmp_path, monkeypatch):
-    client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
-    backup = deepcopy(client.objects)
-    original = client.delete_object
-
-    def delete(**kwargs):
-        if kwargs["Key"] == ROOT + "job_1/index.html":
-            raise RuntimeError("interrupted")
-        return original(**kwargs)
-
-    monkeypatch.setattr(client, "delete_object", delete)
-    with pytest.raises(RuntimeError, match="interrupted"):
-        clean(client)
-    monkeypatch.setattr(client, "delete_object", original)
-    with pytest.raises(ValueError, match="Restore the snapshot"):
-        clean(client)
-    for key, value in backup.items():
-        if key.startswith(ROOT + "job_1/"):
-            client.objects[key] = value
-        else:
-            assert client.objects[key] == value
-    clean(client)
-    assert ROOT + "job_1/index.html" not in client.objects
-    assert ROOT + "job_2/index.html" in client.objects
-
-
-def test_generated_custom_assets_expire_but_extra_files_block_cleanup(publication, monkeypatch):
+def test_generated_custom_assets_expire_with_their_report(publication, monkeypatch):
     args, client, _, _ = publication
     args.provider = "gitlab"
     monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", GROUP)
@@ -501,12 +519,7 @@ def test_generated_custom_assets_expire_but_extra_files_block_cleanup(publicatio
     # The generator fixture writes a nonstandard attachment.
     assert ROOT + "job_3/data/log.txt" in client.objects
     extra = ROOT + "job_3/data/attachments/deadbeef.log"
-    client.add(extra, b"private upload")
-    before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="Changed report file set"):
-        clean(client)
-    assert before == client.objects
-    del client.objects[extra]
+    client.add(extra, b"extra attachment")
     clean(client)
     assert not any(key.startswith(ROOT + "job_3/") for key in client.objects)
     assert ROOT + "job_4/data/log.txt" in client.objects
@@ -522,26 +535,7 @@ def test_malformed_parent_links_stop_before_any_removal(tmp_path):
     assert before == client.objects
 
 
-@pytest.mark.parametrize("apply", [False, True])
-@pytest.mark.parametrize("marker", [OLD, OLD + "\nfiles_sha256="])
-def test_unverified_attachments_survive_with_warning(tmp_path, capsys, apply, marker):
-    client = seed(tmp_path)
-    client.add(ROOT + "job_1/.modified_at", marker.encode())
-    client.add(ROOT + "job_1/data/attachments/deadbeef.log", b"private upload")
-    before = deepcopy(client.objects)
-    clean(client, apply=apply)
-    result = capsys.readouterr()
-    if apply:
-        assert "WARNING" in result.err and GROUP + "/job_1" in result.err and "files_sha256" in result.err
-    else:
-        assert not result.err and f"Candidate: {GROUP}/job_1" in result.out
-    assert "Expired:" not in result.out
-    assert client.objects == before
-    assert not any(key.startswith(ROOT) for _, key in client.writes)
-    assert not any("attachments" in key for key in client.reads)
-
-
-def test_apply_rechecks_preview_candidates_and_keeps_legacy_plugins(tmp_path, capsys):
+def test_cleanup_expires_legacy_plugins_only_on_apply(tmp_path, capsys):
     client = seed(tmp_path, (OLD, OLD))
     client.add(ROOT + "job_1/.modified_at", OLD.encode())
     client.add(ROOT + "job_1/plugins/custom/file.js", b"plugin")
@@ -552,34 +546,21 @@ def test_apply_rechecks_preview_candidates_and_keeps_legacy_plugins(tmp_path, ca
     assert before == client.objects and not client.writes
 
     clean(client)
-    output = capsys.readouterr()
-    assert GROUP + "/job_1" in output.err
-    assert [line for line in output.out.splitlines() if line.startswith("Expired:")] == [f"Expired: {GROUP}/job_2"]
-    assert not any(k.startswith(ROOT + "job_2/") for k in client.objects)
-    assert all(client.objects[k] == v for k, v in before.items() if k.startswith((ROOT + "job_1/", ROOT + "history/")))
-    assert b"../job_1/" in client.objects[ROOT + "latest/index.html"]["body"]
-    assert set(embedded(client.objects[ROOT + "index.html"]["body"])["reports"]) == {"job_1"}
+    assert not any(k.startswith(ROOT) for k in client.objects)
+    assert not any(k.startswith(ROOT + "job_") for k in client.reads)
 
 
-def test_file_set_mismatch_aborts_before_removing_verified_neighbours(tmp_path):
-    client = seed(tmp_path, (OLD, OLD))
-    client.add(ROOT + "job_2/data/attachments/deadbeef.log", b"private upload")
-    before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="Changed report file set"):
-        clean(client)
-    assert client.objects == before
-
-
-def test_interrupted_removal_cannot_turn_a_damaged_snapshot_into_a_legacy_report(tmp_path, monkeypatch):
-    client = seed(tmp_path, (OLD, OLD))
+@pytest.mark.parametrize("failed", ["widgets/summary.json", ".modified_at", "index.html"])
+def test_retry_finishes_interrupted_report_deletion(tmp_path, monkeypatch, failed):
+    client = seed(tmp_path, (OLD, OLD, "2026-03-01T00:00:00Z"))
     prefix = ROOT + "job_1/"
     client.add(prefix + "app.js", b"asset")
-    digest = file_set_digest({"index.html", "widgets/summary.json", ".modified_at", "app.js"})
-    client.add(prefix + ".modified_at", f"{OLD}\n\nfiles_sha256={digest}\n".encode())
+    page = ROOT + "index.html"
+    before = client.objects[page]
     original = client.delete_object
 
     def interrupt(**kwargs):
-        if kwargs["Key"] == prefix + "widgets/summary.json":
+        if kwargs["Key"] == prefix + failed:
             raise RuntimeError("interrupted")
         return original(**kwargs)
 
@@ -588,9 +569,88 @@ def test_interrupted_removal_cannot_turn_a_damaged_snapshot_into_a_legacy_report
         with pytest.raises(RuntimeError, match="interrupted"):
             clean(client)
     assert prefix + "app.js" not in client.objects
-    before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="Changed report file set"):
-        clean(client)
-    assert before == client.objects
-    assert prefix + ".modified_at" in client.objects
+    assert client.objects[page] == before
     assert ROOT + "job_2/index.html" in client.objects
+    clean(client)
+    assert not any(key.startswith((prefix, ROOT + "job_2/")) for key in client.objects)
+    assert set(embedded(client.objects[page]["body"])["reports"]) == {"job_3"}
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_retry_skips_a_fully_deleted_report_and_finishes_the_next(tmp_path, monkeypatch, last):
+    dates = (OLD, OLD) if last else (OLD, OLD, "2026-03-01T00:00:00Z")
+    client = seed(tmp_path, dates)
+    original = client.delete_object
+    index = ROOT + "index.html"
+    before = client.objects[index]
+
+    def interrupt(**kwargs):
+        if kwargs["Key"].startswith(ROOT + "job_2/"):
+            raise RuntimeError("interrupted")
+        return original(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "delete_object", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            clean(client)
+    assert not any(key.startswith(ROOT + "job_1/") for key in client.objects)
+    assert client.objects[index] == before
+    assert not any(op == "put" and key.endswith("index.html") for op, key in client.writes)
+
+    client.listings.clear()
+    clean(client)
+    assert not any(key.startswith(ROOT + "job_1/") for key, _ in client.listings)
+    if last:
+        assert set(client.objects) == {"archive/index.html"}
+    else:
+        assert set(embedded(client.objects[index]["body"])["reports"]) == {"job_3"}
+        assert ROOT + "history/history.json" in client.objects
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_retry_after_index_write_failure_needs_no_report_backup(tmp_path, last, lost_response):
+    dates = (OLD,) if last else (OLD, "2026-03-01T00:00:00Z")
+    client = seed(tmp_path, dates, sibling=last)
+    page = ROOT + "index.html"
+    before = client.objects[page]
+    client.fail_after_write = lost_response
+    client.fail_key = "archive/dev/app/index.html" if last else page
+    with pytest.raises(RuntimeError, match="synthetic"):
+        clean(client)
+    assert not any(key.startswith(ROOT + "job_1/") for key in client.objects)
+    if last or not lost_response:
+        assert client.objects[page] == before
+    clean(client)
+    if last:
+        assert not any(key.startswith(ROOT) for key in client.objects)
+        assert b"master/" not in client.objects["archive/dev/app/index.html"]["body"]
+        assert "archive/dev/app/next/job_1/index.html" in client.objects
+    else:
+        assert set(embedded(client.objects[page]["body"])["reports"]) == {"job_2"}
+        assert ROOT + "history/history.json" in client.objects
+
+
+def test_retry_repairs_latest_after_report_deletion(tmp_path):
+    client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
+    key = ROOT + "latest/index.html"
+    client.add(key, gui.REDIRECT_HTML_TEMPLATE.format(href="../job_1/").encode())
+    page = ROOT + "index.html"
+    before = client.objects[page]
+    client.fail_key = key
+    with pytest.raises(RuntimeError, match="interrupted upload"):
+        clean(client)
+    assert not any(k.startswith(ROOT + "job_1/") for k in client.objects)
+    assert client.objects[page] == before
+    clean(client)
+    assert b"../job_2/" in client.objects[key]["body"]
+    assert set(embedded(client.objects[page]["body"])["reports"]) == {"job_2"}
+
+
+def test_repeat_after_complete_namespace_removal_is_a_noop(tmp_path):
+    client = seed(tmp_path)
+    clean(client)
+    client.writes.clear()
+    clean(client)
+    assert set(client.objects) == {"archive/index.html"}
+    assert not client.writes

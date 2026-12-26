@@ -54,12 +54,14 @@ class MemoryS3:
                 page.setdefault(kind, []).append(item)
             yield page
 
-    def get_object(self, *, Bucket, Key):
+    def get_object(self, *, Bucket, Key, IfMatch=None):
         assert Bucket == "reports"
         self.reads.append(Key)
         self.require_object(Key)
+        self.check_condition(Key, IfMatch=IfMatch)
         item = self.objects[Key]
-        return {**{k: v for k, v in item.items() if k != "body"}, "Body": BytesIO(item["body"])}
+        return {**{k: v for k, v in item.items() if k != "body"},
+                "ContentLength": len(item["body"]), "Body": BytesIO(item["body"])}
 
     def require_object(self, key):
         if key not in self.objects:

@@ -1,13 +1,18 @@
 """Transfer explicit report file lists without mirroring an S3 prefix."""
 
+from contextlib import closing
 import mimetypes
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 from urllib.parse import urlsplit
 
 from boto3.s3.transfer import TransferConfig
+from botocore.exceptions import (
+    ClientError, FlexibleChecksumError, IncompleteReadError, ReadTimeoutError, ResponseStreamingError,
+)
 
 from s3_tree import relative_key
 
@@ -35,6 +40,33 @@ class ReportTransfers:
     def upload(self, path, key, headers=None):
         self.client.upload_file(str(path), self.bucket, key, Config=self.config,
                                 ExtraArgs=upload_headers(path) if headers is None else headers)
+
+    def download_backup(self, key, path, previous=None):
+        """Pin rollback bytes and headers to the listing or the first GET of a navigation page."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for attempt in range(1, self.config.num_download_attempts + 1):
+            condition = {"IfMatch": previous["ETag"]} if previous is not None else {}
+            try:
+                response = self.client.get_object(Bucket=self.bucket, Key=key, **condition)
+            except ClientError as error:
+                if previous is None and error.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+                    return None
+                raise
+            # Botocore retries requests, but a stream can fail after the response starts.
+            try:
+                with closing(response["Body"]) as body, path.open("wb") as target:
+                    if previous is None:
+                        previous = {"ETag": response["ETag"], "Size": response["ContentLength"]}
+                    if response["ETag"] != previous["ETag"]:
+                        raise RuntimeError(f"S3 object changed before backup: {key}")
+                    shutil.copyfileobj(body, target, self.config.io_chunksize)
+                    if target.tell() != previous["Size"]:
+                        raise IncompleteReadError(actual_bytes=target.tell(), expected_bytes=previous["Size"])
+                return response
+            except (IncompleteReadError, ReadTimeoutError, ResponseStreamingError,
+                    FlexibleChecksumError, ConnectionError, TimeoutError):
+                if attempt == self.config.num_download_attempts:
+                    raise
 
     def copy_files(self, root: Path, prefix: str, keys, *, upload: bool):
         keys = sorted(keys)

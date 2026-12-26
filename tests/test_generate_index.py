@@ -717,6 +717,29 @@ def test_namespace_renders_table_and_latest_from_one_sort(tmp_path, monkeypatch)
     assert "../job_2/" in (tmp_path / "latest/index.html").read_text()
 
 
+def test_cached_rows_match_real_reports_without_creating_directories(tmp_path):
+    import generate_index as gui
+
+    original = tmp_path / "source" / "master"
+    retained = original / "2026-03-01_11-00-00-abc"
+    retained.mkdir(parents=True)
+    (retained / "index.html").touch()
+    (retained / ".modified_at").write_text("2026-03-01T11:00:00Z\nreport_id=42")
+    write_summary(retained, {"total": 3, "passed": 1, "failed": 2}, 63000)
+    empty = original / "job_2"
+    empty.mkdir()
+    (empty / "index.html").touch()
+    (empty / ".modified_at").write_text("2026-02-01T00:00:00Z")
+    expected = gui.index_folder(original, root=original.parent).read_bytes()
+    cached = gui.saved_navigation(original)["reports"]
+
+    target = tmp_path / "target" / "master"
+    page = gui.index_folder(target, root=target.parent, cached_reports=cached)
+    assert page.read_bytes() == expected
+    assert (target / "latest/index.html").read_bytes() == (original / "latest/index.html").read_bytes()
+    assert {p.name for p in target.iterdir()} == {"latest", "index.html"}
+
+
 def test_parent_links_stay_identical_across_report_replacements(tmp_path):
     branch = tmp_path / "master"
     job = branch / "job_1"
