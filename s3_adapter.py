@@ -904,6 +904,7 @@ def cleanup(args, client):
     if cutoff is None or cutoff.tzinfo is None:
         raise ValueError("--before must be an ISO 8601 timestamp with timezone")
     base = prefix + scope
+    parent_path = base.removesuffix(group.name + "/")
 
     def listing(path):
         return directory_listing(client, bucket, path, raw=True, root=path == prefix)
@@ -958,13 +959,6 @@ def cleanup(args, client):
         for key in sorted(files, key=lambda k: (k == gui.INDEX_FILENAME, k == gui.MODIFIED_AT_FILENAME)):
             client.delete_object(Bucket=bucket, Key=path + key, IfMatch=files[key]["ETag"])
 
-    def prepare_page(work, path, folder, record, children):
-        if record["reports"]:
-            return retention.render(Path(work), folder, record, children, set())
-        live = {name for name in children if head_if_present(client, bucket, path + name + "/index.html")}
-        aliases = {name for name in live if head_if_present(client, bucket, path + name + "/latest/index.html")}
-        return retention.render(Path(work), folder, record, live, aliases)
-
     def update_alias(path, folder, files, page):
         alias = "latest/index.html"
         new_alias = page.parent / alias
@@ -992,35 +986,45 @@ def cleanup(args, client):
             verify_index(client, bucket, key, page)
             remove(path, {sidecar: files[sidecar]})
 
-    def parent_plan():
-        # Check every affected page before the first destructive operation.
-        empty = []
-        removed = group.name
-        for parent in group.parents:
-            path = prefix + (parent.as_posix() + "/" if parent.parts else "")
-            files, folders = listing(path)
-            record = navigation(path, files)
-            if record["reports"] or removed not in folders:
-                raise ValueError(f"Mixed or changed parent at {path}. Run targeted refresh-gui")
-            folders.remove(removed)
-            owned = files.copy()
-            if parent.parts and folders <= {"latest"} and managed(path, owned, folders):
-                empty.append((path, owned))
-                removed = parent.name
-                continue
-            if "latest" in folders:
-                item = head_if_present(client, bucket, path + "latest/index.html")
-                if item and gui.managed_alias(checked_read(path + "latest/index.html", item)):
-                    files["latest/index.html"] = item
-            return empty, (path, parent, files, record, folders - gui.HIDDEN_INDEX_ENTRIES)
+    def prepare_parent(work, files, folders, record):
+        if record["reports"]:
+            raise ValueError(f"Mixed parent at {parent_path}. Run targeted refresh-gui")
+        if "latest" in folders:
+            key = parent_path + "latest/index.html"
+            item = head_if_present(client, bucket, key)
+            if item and gui.managed_alias(checked_read(key, item)):
+                files["latest/index.html"] = item
+        siblings = folders - gui.HIDDEN_INDEX_ENTRIES - {group.name}
+        live = {name for name in siblings if head_if_present(client, bucket, parent_path + name + "/index.html")}
+        aliases = {name for name in live if head_if_present(client, bucket, parent_path + name + "/latest/index.html")}
+        return retention.render(Path(work), group.parent, record, live, aliases)
+
+    def finish_parent_update():
+        # A previous cleanup may have removed the namespace before its parent PUT failed.
+        files, folders = listing(parent_path)
+        if group.name in folders:
+            raise ValueError(f"Missing index in {base}. Run targeted refresh-gui")
+        if "index.html" not in files:
+            return
+        record = navigation(parent_path, files)
+        if record.get("links", {}).get(group.name) != "namespace":
+            return
+        with (publish_lock(client, bucket, prefix, group=group),
+              publish_lock(client, bucket, prefix, name=PARENT_LOCK),
+              TemporaryDirectory() as work):
+            if listing(parent_path) != (files, folders):
+                raise RuntimeError(f"Parent changed during cleanup: {parent_path}")
+            page = prepare_parent(work, files, folders, record)
+            update_alias(parent_path, group.parent, files, page)
+            update_index(parent_path, files, page)
 
     # A preview or a no-op cleanup needs only the namespace index.
     try:
         response = client.get_object(Bucket=bucket, Key=base + "index.html")
     except ClientError as error:
         if error.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
-            if args.apply and not any(listing(base)):
-                return  # A previous cleanup already removed the whole namespace.
+            if args.apply:
+                return finish_parent_update()
             raise ValueError(f"Missing index in {base}. Run targeted refresh-gui") from error
         raise
     with closing(response["Body"]) as stream:
@@ -1059,37 +1063,32 @@ def cleanup(args, client):
         remaining = children.difference(candidates)
         if not remaining:
             locks.enter_context(publish_lock(client, bucket, prefix, name=PARENT_LOCK))
-        owned = files.copy()
         services = folders - children if not remaining else folders & {"latest"}
-        if not managed(base, owned, services):
+        if not managed(base, files, services):
             raise ValueError(f"Unknown objects in {scope}, refusing removal")
-        if remaining:
-            survivor = base, group, owned, record, remaining
-        else:
-            empty, survivor = parent_plan()
-        path, folder, pages, state, live = survivor
+        # Validate and render before deleting anything. Only publish after deletion succeeds.
         work = locks.enter_context(TemporaryDirectory())
-        page = prepare_page(work, path, folder, state, live)
+        if remaining:
+            path, folder, pages = base, group, files
+            page = retention.render(Path(work), group, record, remaining, set())
+        else:
+            path, folder = parent_path, group.parent
+            pages, siblings = listing(path)
+            if group.name not in siblings:
+                raise ValueError(f"Changed parent at {path}. Run targeted refresh-gui")
+            page = prepare_parent(work, pages, siblings, navigation(path, pages))
         for name in candidates:
             if name in children:
                 report = base + name + "/"
                 remove(report, contents(report))
                 print(f"Expired: {scope}{name}")
 
-        # Keep the old namespace index as the retry list until all reports
-        # are gone and the surviving page has been published.
-        update_alias(path, folder, pages, page)
-        update_index(path, pages, page)
         if not remaining:
-            remove(base, owned)
+            remove(base, files)
             if contents(base):
                 raise RuntimeError(f"Namespace no longer empty: {scope}")
-            for parent, managed_files in empty:
-                if fingerprint(contents(parent)) != fingerprint(managed_files):
-                    raise RuntimeError(f"Parent changed during cleanup: {parent}")
-                remove(parent, managed_files)
-                if contents(parent):
-                    raise RuntimeError(f"Parent no longer empty: {parent}")
+        update_alias(path, folder, pages, page)
+        update_index(path, pages, page)
 
 
 def parser() -> argparse.ArgumentParser:

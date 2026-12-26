@@ -374,18 +374,21 @@ including custom attachments and legacy files. It does not read individual
 report markers or check file name digests. Cleanup never scans retained
 report contents. It keeps history while at least one report remains.
 
-Mixed trees are skipped. A missing or inconsistent index requires a targeted
-`refresh-gui`. Cleanup refuses truncated indexes. Removing the last report
-retires the managed namespace and empty managed ancestors up to the archive
-root. Unrecognized files outside report prefixes stop the cascade.
+Mixed trees are skipped. Cleanup refuses truncated indexes and stops if
+the namespace contains unrecognized files outside report prefixes.
+A missing index in a nonempty namespace requires a targeted `refresh-gui`.
 
-Cleanup deletes report files before updating `latest` and the index.
-Each delete checks the listed ETag. If a delete fails, the old index
-still names the expired reports. Retry `cleanup --apply` with the same
-path and cutoff. Core skips expired prefixes already gone and deletes
-the remaining files, then publishes navigation. A missing retained
-prefix or an unexpected report stops deletion. Once the namespace is
-empty, rerunning `cleanup --apply` is a no-op.
+Cleanup deletes expired reports before updating navigation. Each delete
+checks the listed ETag. When the last report expires, Core removes the
+namespace, including its history and `latest/`, then updates only its
+immediate parent's index and managed `latest/`. All parent directories
+remain in place, even when empty. For example, removing `dev/app/master/`
+keeps `dev/app/` and leaves the indexes for `dev/` and the archive root untouched.
+
+After an interruption, retry `cleanup --apply` with the same path and cutoff.
+Core skips expired prefixes already gone. If the namespace is gone but the
+parent index still lists it as a namespace, the retry finishes the parent
+update under lock. A completed cleanup can be repeated without writes.
 
 ## Existing reports in S3
 

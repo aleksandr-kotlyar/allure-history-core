@@ -15,6 +15,7 @@ from tests.test_s3_publish import embedded, publication
 CUTOFF = datetime(2026, 1, 1, tzinfo=UTC)
 GROUP = "dev/app/master"
 ROOT = "archive/" + GROUP + "/"
+PARENT = "archive/dev/app/"
 OLD = "2025-01-01T00:00:00Z"
 
 
@@ -50,10 +51,10 @@ def test_select_expired_warns_on_bad_timestamp(capsys):
     assert "WARNING" in warning and "job_2" in warning
 
 
-def seed(tmp_path, dates=(OLD,), sibling=False):
+def seed(tmp_path, dates=(OLD,), sibling=False, group_path=GROUP):
     client = MemoryS3()
     root = tmp_path / "store"
-    for group in [GROUP] + (["dev/app/next"] if sibling else []):
+    for group in [group_path] + (["dev/app/next"] if sibling else []):
         base = root / group
         for i, date in enumerate(dates, 1):
             report = base / f"job_{i}"
@@ -193,7 +194,7 @@ def test_mixed_namespace_warns_and_skips(tmp_path, capsys):
     assert client.objects == before
 
 
-def test_cascade_stops_at_sibling_without_dangling_redirect(tmp_path):
+def test_last_report_cleanup_keeps_sibling_without_dangling_redirect(tmp_path):
     client = seed(tmp_path, sibling=True)
     before = deepcopy(client.objects)
     clean(client)
@@ -210,7 +211,7 @@ def test_cascade_stops_at_sibling_without_dangling_redirect(tmp_path):
 
 
 @pytest.mark.parametrize("extra", [".unknown", "partial/x", "latest/user.txt", ".allure-history-index.lock", ""])
-def test_cascade_observes_even_hidden_or_incomplete_siblings(tmp_path, extra):
+def test_parent_keeps_hidden_or_incomplete_siblings(tmp_path, extra):
     client = seed(tmp_path)
     base = "archive/dev/app/"
     client.add(base + extra, b"keep")
@@ -222,15 +223,33 @@ def test_cascade_observes_even_hidden_or_incomplete_siblings(tmp_path, extra):
     assert not any(key.startswith(ROOT) for key in client.objects)
 
 
+def test_cleanup_of_top_level_namespace_preserves_archive_root(tmp_path):
+    client = seed(tmp_path, group_path="master")
+    clean(client, path="master")
+    assert set(client.objects) == {"archive/index.html", "archive/latest/index.html"}
+    assert b"master/" not in client.objects["archive/index.html"]["body"]
+    assert client.objects["archive/latest/index.html"]["body"] == gui.EMPTY_LATEST
+
+
 @pytest.mark.parametrize("legacy_marker", [False, True])
 def test_remove_last_then_recreate_namespace(tmp_path, monkeypatch, publication, legacy_marker):
     args, client, *_ = publication
     client.objects = seed(tmp_path).objects
     if not legacy_marker:
         del client.objects[ROOT + ".modified_at"]
+    before = deepcopy(client.objects)
     clean(client)
-    assert set(client.objects) == {"archive/index.html"}
-    assert b"No reports yet" in client.objects["archive/index.html"]["body"]
+    assert set(client.objects) == {k for k in before if not k.startswith(ROOT)}
+    assert b"No reports yet" in client.objects[PARENT + "index.html"]["body"]
+    assert client.objects[PARENT + "latest/index.html"]["body"] == gui.EMPTY_LATEST
+    assert all(client.objects[k] == v for k, v in before.items() if not k.startswith(PARENT))
+    assert all(k.startswith(PARENT) for k in client.reads)
+    assert all(k.startswith(PARENT) for k, _ in client.listings)
+    removed = client.writes.index(("delete", ROOT + "index.html"))
+    assert client.writes.index(("delete", ROOT + "job_1/index.html")) < removed
+    assert removed < client.writes.index(("put", PARENT + "latest/index.html"))
+    assert removed < client.writes.index(("put", PARENT + "index.html"))
+
     monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", GROUP)
     s3.publish_job(args, client)
     assert ROOT + "job_3/index.html" in client.objects
@@ -385,15 +404,42 @@ def test_cleanup_deletes_reports_before_updating_redirect_and_index(tmp_path):
     assert last_delete < client.writes.index(("put", key)) < client.writes.index(("put", ROOT + "index.html"))
 
 
-def test_late_parent_validation_failure_does_not_remove_namespace(tmp_path):
+def test_cleanup_ignores_unmanaged_navigation_above_the_parent(tmp_path):
     client = seed(tmp_path)
     key = "archive/dev/" + gui.NAVIGATION_METADATA_FILENAME
     client.add("archive/dev/index.html", b"old unverified index")
     client.add(key, b'{"version":1,"modified_at":"","latest":null}', **s3.navigation_headers(key))
     before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="refresh-gui"):
-        clean(client)
-    assert before == client.objects
+    clean(client)
+    assert all(client.objects[k] == v for k, v in before.items() if not k.startswith(PARENT))
+    assert not any(key.startswith(ROOT) for key in client.objects)
+
+
+@pytest.mark.parametrize("failed", ["index.html", "latest/index.html"])
+def test_failed_namespace_delete_keeps_next_publication_reachable(tmp_path, publication, monkeypatch, failed):
+    args, client, *_ = publication
+    client.objects = seed(tmp_path).objects
+    monkeypatch.setenv("ALLURE_HISTORY_GROUP_PATH", GROUP)
+    before = deepcopy(client.objects)
+    delete = client.delete_object
+
+    def interrupt(**kwargs):
+        if kwargs["Key"] == ROOT + failed:
+            raise RuntimeError("interrupted")
+        return delete(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "delete_object", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            clean(client)
+    assert ROOT + "job_1/index.html" not in client.objects
+    assert all(client.objects[k] == v for k, v in before.items() if not k.startswith(ROOT))
+
+    s3.publish_job(args, client)
+    for path, child in [("", "dev"), ("dev/", "app"), ("dev/app/", "master"), (GROUP + "/", "job_3")]:
+        assert f'href="{child}/"'.encode() in client.objects["archive/" + path + "index.html"]["body"]
+    assert ROOT + "job_3/index.html" in client.objects
+    assert b"../job_3/" in client.objects[ROOT + "latest/index.html"]["body"]
 
 
 def test_new_sibling_can_register_after_concurrent_last_report_cleanup(tmp_path, publication, monkeypatch):
@@ -406,7 +452,8 @@ def test_new_sibling_can_register_after_concurrent_last_report_cleanup(tmp_path,
     def build_while_previous_group_expires(**kwargs):
         build(**kwargs)
         clean(client)
-        assert not any(key.startswith("archive/dev/") for key in client.objects)
+        assert not any(key.startswith(ROOT) for key in client.objects)
+        assert PARENT + "index.html" in client.objects
 
     monkeypatch.setattr(github_adapter, "build_report", build_while_previous_group_expires)
     s3.publish_job(args, client)
@@ -601,7 +648,8 @@ def test_retry_skips_a_fully_deleted_report_and_finishes_the_next(tmp_path, monk
     clean(client)
     assert not any(key.startswith(ROOT + "job_1/") for key, _ in client.listings)
     if last:
-        assert set(client.objects) == {"archive/index.html"}
+        assert not any(k.startswith(ROOT) for k in client.objects)
+        assert b"master/" not in client.objects[PARENT + "index.html"]["body"]
     else:
         assert set(embedded(client.objects[index]["body"])["reports"]) == {"job_3"}
         assert ROOT + "history/history.json" in client.objects
@@ -619,7 +667,9 @@ def test_retry_after_index_write_failure_needs_no_report_backup(tmp_path, last, 
     with pytest.raises(RuntimeError, match="synthetic"):
         clean(client)
     assert not any(key.startswith(ROOT + "job_1/") for key in client.objects)
-    if last or not lost_response:
+    if last:
+        assert not any(key.startswith(ROOT) for key in client.objects)
+    elif not lost_response:
         assert client.objects[page] == before
     clean(client)
     if last:
@@ -647,10 +697,43 @@ def test_retry_repairs_latest_after_report_deletion(tmp_path):
     assert set(embedded(client.objects[page]["body"])["reports"]) == {"job_2"}
 
 
+@pytest.mark.parametrize("failed", ["latest/index.html", "index.html"])
+def test_retry_finishes_interrupted_empty_parent_update(tmp_path, failed):
+    client = seed(tmp_path)
+    client.fail_key = PARENT + failed
+    with pytest.raises(RuntimeError, match="interrupted upload"):
+        clean(client)
+    assert not any(k.startswith(ROOT) for k in client.objects)
+    clean(client)
+    assert b"master/" not in client.objects[PARENT + "index.html"]["body"]
+    assert client.objects[PARENT + "latest/index.html"]["body"] == gui.EMPTY_LATEST
+    assert b"app/" in client.objects["archive/dev/index.html"]["body"]
+
+
+def test_retry_does_not_unlink_a_namespace_recreated_before_the_lock(tmp_path, monkeypatch):
+    client = seed(tmp_path)
+    original = deepcopy(client.objects)
+    client.fail_key = PARENT + "index.html"
+    with pytest.raises(RuntimeError, match="interrupted upload"):
+        clean(client)
+    put = client.put_object
+
+    def recreate(**kwargs):
+        if kwargs["Key"].endswith("/groups/" + GROUP):
+            client.objects.update(original)
+        return put(**kwargs)
+
+    monkeypatch.setattr(client, "put_object", recreate)
+    with pytest.raises(RuntimeError, match="Parent changed"):
+        clean(client)
+    assert client.objects == original
+
+
 def test_repeat_after_complete_namespace_removal_is_a_noop(tmp_path):
     client = seed(tmp_path)
     clean(client)
+    before = deepcopy(client.objects)
     client.writes.clear()
     clean(client)
-    assert set(client.objects) == {"archive/index.html"}
+    assert client.objects == before
     assert not client.writes
