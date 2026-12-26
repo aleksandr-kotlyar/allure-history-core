@@ -55,10 +55,11 @@ allure-history smoke \
 
 ## Runtime Contract
 
-`--reports-to-keep` (`REPORTS_TO_KEEP` in CI) defaults to 30 snapshots per group.
-Set it to `0` to keep all snapshots, for example when a scheduled job handles
-cleanup. History and indexes still update, and retries can still replace the
-same snapshot. Negative values are rejected.
+Pages and local builds keep 30 snapshots per group by default.
+Set `--reports-to-keep` (`REPORTS_TO_KEEP` in CI) to `0` to keep all snapshots.
+History and indexes still update, and retries can still replace the same
+snapshot. Negative values are rejected. S3 publication keeps all prior runs.
+Use [separate cleanup](#cleaning-up-s3-by-age) to expire them by age.
 
 The `build-report` command expects an existing or empty public storage tree. It:
 
@@ -494,7 +495,8 @@ Core uses `YYYY.CORE.0`. Use the year of the Core tag pipeline and increment
 the middle number once per published version, including bug fixes. The first
 version each year is `YYYY.1.0`. Existing tags keep their original meaning.
 The 2026 counter includes the 12 distinct versions from the monorepo and
-Core (`2026.2.1` through `2026.2.11` and `2026.4.1`). The next is `2026.13.0`.
+Core (`2026.2.1` through `2026.2.11` and `2026.4.1`). Core `2026.13.0` was
+the first release under this numbering scheme.
 
 Each adapter uses `YYYY.CORE.N` and starts its own counter at 1 on each
 Core version. Component `2026.13.7` and Action `2026.13.2` both require the

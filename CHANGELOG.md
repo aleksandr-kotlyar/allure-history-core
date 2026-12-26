@@ -2,32 +2,54 @@
 
 ## Unreleased
 
-- Publish S3 groups in parallel with a separate lock per group. Upgrade all
-  writers together. Contention waits up to 300 seconds per acquisition by
-  default. See the [S3 publishing guide](README.md#publishing-reports-to-s3).
-- Reuse report rows in the existing S3 navigation JSON. The first publication
-  upgrades legacy groups automatically. Run `allure-history-s3-refresh-gui`
-  after changing published snapshots outside Core.
-- Recover legacy `.history/` trends when `history/` is empty.
-- Customize GitLab executor links and export report coordinates through
-  `allure-history.env` after publication.
+## 2026.14.0
 
+S3 publishers can now run in parallel across namespaces. Jobs updating
+the same history wait up to 300 seconds by default for the namespace lock.
+
+**S3 publication no longer expires older reports.** The publisher ignores
+`REPORTS_TO_KEEP` on S3. Schedule cleanup separately for each namespace
+with a retention policy.
+
+### Upgrading S3 archives
+
+- Pause publication and cleanup while upgrading all writers and maintenance
+  jobs that share a prefix. Reserve each report path for Core. Cleanup removes
+  every file under an expired report, including attachments and custom files.
+- Use `allure-history-s3 cleanup` with `--path` and `--before` to preview
+  expired reports in one namespace. Add `--apply` to delete them. History
+  stays until the last report expires. See the [cleanup guide](https://gitlab.com/aleksandr-kotlyar/allure-history-core/-/blob/2026.14.0/README.md#cleaning-up-s3-by-age).
+- A retry overwrites the report in place and removes obsolete files after
+  publication. Core attempts to restore shared history and navigation on
+  failure. If a replacement stops midway, retry the same report ID in a
+  clean workspace to repair the files at the original URL.
+
+### Added
+
+- Choose `job` (default), `datetime` or `datetime-hash` for report directories.
+  Retrying the same report ID in the same namespace preserves its URL.
+- Set upstream build links, names and creation times in downstream pipelines.
+  Successful GitLab publications export the report URL, ID and group in
+  `allure-history.env`.
+- Use `--path` and `--recursive` to preview or repair navigation in one part
+  of an S3 archive. Set `ALLURE_DEFAULT_NS` to select the primary namespace.
+- Set `REPORTS_TO_KEEP=0` to keep all reports on Pages. The default is 30.
 
 ### Changed
 
-- Core bundles checksum-verified `terryrankine/s5cmd` 2.4.2 for batch transfers
-  of S3 report files, history and retry backups. Custom images need this
-  binary on `PATH` for `publish-job`. Boto3 still handles navigation, locking,
-  rollback and deletion.
+- Core embeds navigation data in `index.html`, reuses indexed report rows
+  and migrates legacy indexes on write. It imports trends from `.history/`
+  when `history/` is empty.
+- The image bundles checksum-verified `terryrankine/s5cmd` 2.4.2 for batch
+  uploads and legacy history imports. Custom images need this binary on
+  `PATH` for S3 publication.
 
 ### Removed
 
-- The image no longer installs `curl`. Custom jobs that invoke it must
-  provide it in their own image.
-- Removed the standalone Python entry points for smoke checks, indexing
-  and pruning. Use `allure-history smoke` for Pages checks. `build-report`
-  handles indexing and retention. `allure-history index` creates a separate
-  preview and does not update the source tree.
+- The image no longer includes `curl`. Custom jobs that use it must supply it.
+- Use `allure-history smoke` for Pages checks, `allure-history index` for a
+  separate navigation preview and `allure-history build-report` for local
+  retention. The standalone Python entry points for those tasks are gone.
 
 ## 2026.13.0 (2026-12-13)
 
