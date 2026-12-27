@@ -257,8 +257,8 @@ Core discovers the subtree through folder listings and report metadata.
 
 For the current group, Core matches cached rows against a live listing and
 renders retained rows directly from the embedded JSON. With a complete
-index, the namespace lock lets Core reuse the initial listings of the
-namespace, history and target report. The index write still checks its ETag.
+index, Core reuses the initial listings of the namespace, history and target
+report. The index write still checks its ETag.
 Only new or invalid rows need individual report metadata. The first publication
 without a usable index discovers the reports once. A retry rebuilds its row from the replacement report. After a successful
 publication Core retires verified sidecars. A failure at this last step leaves
@@ -274,9 +274,9 @@ assets and history, and for legacy history imports. Each batch uses the endpoint
 region and credentials resolved by boto3. Core uploads the report entry page
 only after all assets succeed.
 
-Boto3 handles single files, navigation, conditional writes, locks and
-deletion. S3 publishing keeps every previous run, even if `REPORTS_TO_KEEP`
-is set. A retry replaces the same snapshot. After successful publication,
+Boto3 handles single files, navigation, conditional writes and deletion.
+S3 publishing keeps every previous run, even if `REPORTS_TO_KEEP` is set.
+A retry replaces the same snapshot. After successful publication,
 Core deletes obsolete files inside that report, including leftovers from
 interrupted uploads and legacy files. Reserve that path exclusively for Core.
 Schedule cleanup separately according to your storage policy.
@@ -298,58 +298,64 @@ s3 =
     addressing_style = path
 ```
 
-If the prefix is busy, the next job retries once per second for up to 300 seconds.
-Set `ALLURE_HISTORY_S3_LOCK_TIMEOUT` to a whole number of seconds in the job
-environment to change the wait. Use `0` for a single attempt. A timeout fails
-the waiting job and leaves the current publisher's lock intact. Once the lock is
-acquired, `publish-job` reads the latest history.
+### Serialize S3 writers in CI
 
-Each group holds its own conditional lock from history retrieval through
-publication. Different groups can generate reports and upload assets concurrently.
-An established namespace updates its own index and latest link under its
-group lock. Structural changes also take the shared parent lock. A retry of
-a live report defers the timestamp and summary until the entry page is ready.
+Use **one queue per archive** for all `publish-job` and `cleanup --apply`
+jobs, from the first history read to the last write. Different branches and
+environments can update the same parent and root indexes. Only disjoint
+archive roots can use separate queues.
 
-Before upgrading, pause publication and cleanup for the prefix. Stop any
-jobs that rebuild S3 navigation separately and remove them from CI. Upgrade
-all writers together before resuming. Older jobs may use incompatible locks
-or expect timestamps on directory and latest entries.
+Both CI adapters map `environment` to `ENV` (default `dev`) and `group-path`
+to `ALLURE_HISTORY_GROUP_PATH`. Without a custom path, GitLab uses
+`ENV/CI_COMMIT_REF_SLUG` and GitHub uses `ENV/` plus the slug of
+`GITHUB_HEAD_REF` or `GITHUB_REF_NAME`. These settings select the history
+within the archive. The queue stays the same.
 
-On failure, Core attempts to restore shared history and navigation. It
-overwrites the report in place without downloading a backup. A failed
-replacement can leave a mixture of old and new files at the published URL.
-Retry with the same report ID in a clean workspace to repair it.
+- **GitLab** — use the S3 component's `resource-group` input and set the
+  same [`resource_group`](https://docs.gitlab.com/ci/yaml/#resource_group)
+  on the cleanup job. The default is `allure-history-s3`. To override it,
+  set `resource-group: "$ALLURE_HISTORY_S3_GROUP"` with a project variable.
+- **GitHub** — the reusable S3 workflow uses `concurrency-group`, then the
+  repository variable `ALLURE_HISTORY_S3_GROUP`, then `allure-history-s3`. For a direct
+  `/s3` action or CLI job, set the same
+  [`concurrency`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency)
+  on each writer, including cleanup. Use the same group with `queue: max`
+  to keep multiple pending jobs.
 
-Reserve `.allure-history-locks/` at the archive root for
-`groups/<group path>` and `parents`. Locks do not expire automatically.
-Confirm that the owner has stopped before removing a stale lock.
+One project or repository must own the archive. CI groups cannot coordinate
+across projects, providers or direct CLI runs. Pause all writers before
+maintenance outside CI. See [the decision and trade-offs](https://gitlab.com/aleksandr-kotlyar/allure-history-core/-/issues/21).
 
-S3 publication is atomic per object, not per report tree. A failed transfer can
-leave partial new report files; old report retention and history are not advanced
-when snapshot upload fails. Until its entry page is present, a new job prefix
-is excluded from navigation and retention. A failed job can be retried with the same ID
-in a clean local workspace. Keep snapshot IDs unique across jobs/projects sharing
-a group. Stop other publishers before inspecting a lock left by a killed job.
+**Upgrading** — drain old jobs, remove standalone S3 navigation jobs and
+configure the queue on every writer before resuming. Core ignores old lock
+timeouts and reserves `.allure-history-locks/` at the archive root so leftover
+objects stay out of navigation.
 
-The GitLab `allure-history-s3` component and GitHub `s3` action expose this flow.
+A retry of a live report defers the timestamp and summary until the entry page
+is ready. Core attempts to restore shared history and navigation on failure.
+S3 writes are atomic per object. A failed transfer can leave partial files
+or a mix of old and new files at the report URL. Until its entry page is
+present, a new report stays out of navigation and retention. Keep snapshot
+IDs unique within a group and retry a failed publication with the same ID
+in a clean workspace.
 
 ## Cleaning up S3 by age
 
 Use a separate schedule to choose the cutoff for **one exact namespace**.
 Skip namespaces with unlimited retention. Core reads the embedded report rows
 from the namespace index in one GET. Preview prints `Candidate:` lines. Preview
-and runs with no candidates take no locks and perform no writes. Legacy
-indexes with separate metadata require additional reads.
+and runs with no candidates perform no writes. Legacy indexes with separate
+metadata require additional reads.
 
 ```sh
 allure-history-s3 cleanup --s3-uri s3://reports/team \
   --path dev/app/feature --before 2026-01-01T00:00:00Z
 ```
 
-With `--apply` and at least one candidate, Core locks the namespace, checks
-the live listing and re-reads the index if its ETag changed. The indexed
-report date (`modified_at`) determines expiration. Only dates strictly older
-than the cutoff qualify. An unknown date keeps the report with a warning.
+With `--apply` and at least one candidate, Core checks the live listing and
+re-reads the index if its ETag changed. The indexed report date (`modified_at`)
+determines expiration. Only dates strictly older than the cutoff qualify.
+An unknown date keeps the report with a warning.
 
 Reserve each report prefix exclusively for Core. Cleanup lists the keys
 under each expired report once and deletes **everything under that prefix**,
@@ -372,7 +378,7 @@ keeps `dev/app/` and leaves the indexes for `dev/` and the archive root untouche
 After an interruption, retry `cleanup --apply` with the same path and cutoff.
 Core skips expired prefixes already gone. If the namespace is gone but the
 parent index still lists it as a namespace, the retry finishes the parent
-update under lock. A completed cleanup can be repeated without writes.
+update. A completed cleanup can be repeated without writes.
 
 ## Development
 

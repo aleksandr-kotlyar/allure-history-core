@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -26,10 +25,9 @@ from ci_adapter import env_or, output_file_path, report_group, report_name as jo
 import generate_index as gui
 import s3_cleanup as retention
 from s3_transfer import HTML_HEADERS, ReportTransfers
-from s3_tree import (GROUP_LOCKS, LOCK_DIR, IndexChanged, MAX_NAVIGATION_BYTES, SparseTree,
+from s3_tree import (IndexChanged, LEGACY_LOCK_DIR, MAX_NAVIGATION_BYTES, SparseTree,
                      directory_listing, head_if_present, inventory, relative_key)
 
-PARENT_LOCK = LOCK_DIR + "/parents"
 BACKUP_HEADERS = ("ContentType", "CacheControl", "ContentEncoding", "ContentDisposition",
                   "ContentLanguage", "Metadata", "WebsiteRedirectLocation")
 
@@ -108,48 +106,6 @@ def read_object(client, bucket: str, key: str) -> tuple[bytes, dict]:
         response["Body"].close()
 
 
-def lock_attempts(bucket: str, key: str):
-    value = env_or("ALLURE_HISTORY_S3_LOCK_TIMEOUT", env_or("ALLURE_HISTORY_LOCK_TIMEOUT", "300"))
-    if not value.isdecimal():
-        raise ValueError("ALLURE_HISTORY_S3_LOCK_TIMEOUT must be a non-negative integer in seconds")
-    timeout = int(value)
-    deadline = monotonic() + timeout
-    waiting = False
-    while not waiting or monotonic() < deadline:
-        yield
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            break
-        if not waiting:
-            print(f"Waiting up to {timeout}s for lock s3://{bucket}/{key}", file=sys.stderr, flush=True)
-            waiting = True
-        sleep(min(1, remaining))
-    raise TimeoutError(f"Timed out after {timeout}s waiting for lock s3://{bucket}/{key}")
-
-
-def group_lock_key(prefix, group):
-    return prefix + GROUP_LOCKS + group.as_posix()
-
-
-@contextmanager
-def publish_lock(client, bucket: str, key: str):
-    owner = uuid4().hex.encode()
-    for _ in lock_attempts(bucket, key):
-        try:
-            response = client.put_object(Bucket=bucket, Key=key, Body=owner, IfNoneMatch="*")
-        except ClientError as error:
-            code = error.response.get("Error", {}).get("Code")
-            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            if status != 412 and code not in {"PreconditionFailed", "ConditionalRequestConflict"}:
-                raise
-            continue
-        try:
-            yield
-            return
-        finally:
-            client.delete_object(Bucket=bucket, Key=key, IfMatch=response["ETag"])
-
-
 def transfer_files(operation, files) -> None:
     with ThreadPoolExecutor(max_workers=8) as executor:
         for _ in executor.map(operation, files):
@@ -163,7 +119,6 @@ def protect_files(client, bucket, prefix, headers, files, transfers, backup, *, 
         path = backup / key
         folder = Path(key).parent
         cached = navigation.listings.get(folder, ({},))[0].get(gui.INDEX_FILENAME)
-        # A sibling may have updated the parent index since preflight.
         version = (prefix + key, cached["ETag"]) if cached else None
         if version in navigation.page_headers:
             meta = navigation.page_headers[version]
@@ -257,7 +212,7 @@ def publish_job(args, client=None, credentials=None) -> None:
     public.mkdir(parents=True, exist_ok=True)
     transfers = ReportTransfers(client, bucket, credentials)
     group = report_group(provider.report_branch())
-    if group.parts[0] == LOCK_DIR:
+    if group.parts[0] == LEGACY_LOCK_DIR:
         raise ValueError("The S3 lock directory is reserved")
     report_name = job_report_name(provider.job_id())
 
@@ -344,15 +299,10 @@ def publish_job(args, client=None, credentials=None) -> None:
         transfer_files(delete, sorted(names))
 
     history_scope = (group / "history").as_posix()
-    with TemporaryDirectory() as directory, publish_lock(client, bucket, group_lock_key(prefix, group)):
+    with TemporaryDirectory() as directory:
         backup = Path(directory)
         tree = SparseTree(client, bucket, prefix, public, group, report_name)
-        files, folders, _ = tree.list_folder(group)
-        if ((files or folders) and (gui.INDEX_FILENAME not in files or gui.LATEST_DIRNAME not in folders)
-                and head_if_present(client, bucket, prefix + PARENT_LOCK)):
-            # A sibling may be completing legacy registration.
-            with publish_lock(client, bucket, prefix + PARENT_LOCK):
-                tree.list_folder(group)
+        tree.list_folder(group)
         try:
             tree.read_rows(group)
         except IndexChanged:
@@ -376,13 +326,7 @@ def publish_job(args, client=None, credentials=None) -> None:
         if snapshot != public / group / report_name or not (snapshot / "index.html").is_file():
             raise RuntimeError("Core did not produce a report inside the public tree")
         if not indexed:
-            try:
-                tree.check_unchanged()
-            except IndexChanged:
-                # A sibling may still be filling a missing legacy index. Distinguish
-                # that transient state from an unmanaged edit before uploading.
-                with publish_lock(client, bucket, prefix + PARENT_LOCK):
-                    tree.check_unchanged()
+            tree.check_unchanged()
             for key, objects in previous.items():
                 current = inventory(client, bucket, prefix + key + "/", include_markers=True)
                 if fingerprint(current) != fingerprint(objects):
@@ -391,12 +335,10 @@ def publish_job(args, client=None, credentials=None) -> None:
         files = {path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*") if path.is_file()}
         history = public / history_scope
         trends = {path.relative_to(history).as_posix() for path in history.rglob("*") if path.is_file()}
-        # On exit, undo failed writes first, unlock navigation, then prune
-        # files superseded by this retry. Unlock and cleanup errors cannot undo a committed report.
-        with ExitStack() as cleanup, ExitStack() as navigation:
+        # Prune superseded files only after the replacement has been committed.
+        with ExitStack() as cleanup:
             live = gui.INDEX_FILENAME in previous[scope]
             try:
-                # A sibling registering a new group may read this report.
                 # Defer the visible metadata until the entry page is ready.
                 assets = files - {gui.INDEX_FILENAME}
                 deferred = set()
@@ -408,8 +350,6 @@ def publish_job(args, client=None, credentials=None) -> None:
                     transfers.copy_files(history, prefix + history_scope + "/", trends, upload=True)
                     if not deferred:
                         upload(snapshot / gui.INDEX_FILENAME)
-                    if Path() in tree.force:
-                        navigation.enter_context(publish_lock(client, bucket, prefix + PARENT_LOCK))
                     if not indexed:
                         tree.restore()
                     gui.validate_namespace(public, group)
@@ -440,13 +380,13 @@ def publish_job(args, client=None, credentials=None) -> None:
 
 
 def cleanup(args, client):
-    """Expire individual reports. Only the last one needs the structural lock."""
+    """Expire reports and update the parent only when the namespace becomes empty."""
     bucket, prefix = storage_location(args.s3_uri)
     path = args.path
     if not prefix or not path or path != path.strip() or any(c in path for c in "*?[]"):
         raise ValueError("Cleanup requires an exact namespace under a dedicated S3 prefix")
     group = report_group_path(path, "", "")
-    if group.parts[0] == LOCK_DIR:
+    if group.parts[0] == LEGACY_LOCK_DIR:
         raise ValueError("The S3 lock directory is reserved")
     scope = group.as_posix() + "/"
     cutoff = gui.parse_modified_at(args.before)
@@ -557,9 +497,7 @@ def cleanup(args, client):
         record = navigation(parent_path, files)
         if record.get("links", {}).get(group.name) != "namespace":
             return
-        with (publish_lock(client, bucket, group_lock_key(prefix, group)),
-              publish_lock(client, bucket, prefix + PARENT_LOCK),
-              TemporaryDirectory() as work):
+        with TemporaryDirectory() as work:
             if listing(parent_path) != (files, folders):
                 raise RuntimeError(f"Parent changed during cleanup: {parent_path}")
             page = prepare_parent(work, files, folders, record)
@@ -581,7 +519,7 @@ def cleanup(args, client):
         record = retention.validate_navigation(json.loads(raw))
         index_etag = response["ETag"]
     else:
-        # Legacy metadata lives in a separate object. Recheck both under the lock.
+        # Legacy metadata lives in a separate object. Recheck both before deletion.
         record = navigation(base, listing(base)[0])
         index_etag = None
     candidates = retention.select_expired(record, None, cutoff)
@@ -590,32 +528,28 @@ def cleanup(args, client):
             print(f"Candidate: {scope}{name}")
         return
 
-    with ExitStack() as locks:
-        locks.enter_context(publish_lock(client, bucket, group_lock_key(prefix, group)))
-        files, folders = listing(base)
-        children = folders - {"history", ".history", "latest"}
-        if any(not gui.report_name(Path(name)) for name in children):
-            print(f"WARNING: skipping mixed namespace {scope}", file=sys.stderr)
-            return
-        # A publisher can finish between the first GET and the lock.
-        if (index_etag is None or files.get("index.html", {}).get("ETag") != index_etag
-                or gui.NAVIGATION_METADATA_FILENAME in files):
-            record = navigation(base, files)
-            candidates = retention.select_expired(record, None, cutoff)
-        if not candidates:
-            return
+    files, folders = listing(base)
+    children = folders - {"history", ".history", "latest"}
+    if any(not gui.report_name(Path(name)) for name in children):
+        print(f"WARNING: skipping mixed namespace {scope}", file=sys.stderr)
+        return
+    # Check for index changes between the initial GET and the listing.
+    if (index_etag is None or files.get("index.html", {}).get("ETag") != index_etag
+            or gui.NAVIGATION_METADATA_FILENAME in files):
+        record = navigation(base, files)
+        candidates = retention.select_expired(record, None, cutoff)
+    if not candidates:
+        return
 
-        # A previous attempt may have deleted some expired prefixes before
-        # updating the index. All other prefixes must still match.
-        retention.check_reports(record, folders.union(candidates))
-        remaining = children.difference(candidates)
-        if not remaining:
-            locks.enter_context(publish_lock(client, bucket, prefix + PARENT_LOCK))
-        services = folders - children if not remaining else folders & {"latest"}
-        if not managed(base, files, services):
-            raise ValueError(f"Unknown objects in {scope}, refusing removal")
-        # Validate and render before deleting anything. Only publish after deletion succeeds.
-        work = locks.enter_context(TemporaryDirectory())
+    # A previous attempt may have deleted some expired prefixes before
+    # updating the index. All other prefixes must still match.
+    retention.check_reports(record, folders.union(candidates))
+    remaining = children.difference(candidates)
+    services = folders - children if not remaining else folders & {"latest"}
+    if not managed(base, files, services):
+        raise ValueError(f"Unknown objects in {scope}, refusing removal")
+    # Validate and render before deleting anything. Only publish after deletion succeeds.
+    with TemporaryDirectory() as work:
         if remaining:
             path, folder, pages = base, group, files
             page = retention.render(Path(work), group, record, remaining, set())

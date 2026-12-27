@@ -407,7 +407,7 @@ def comment_mr() -> None:
 
 def prepare_publication() -> None:
     DOTENV_FILE.unlink(missing_ok=True)
-    # Trimming would silently select a different history and lock.
+    # Trimming would silently select a different history.
     group = os.environ.get("ALLURE_HISTORY_GROUP_PATH", "")
     if group != group.strip():
         raise ValueError("group-path must not start or end with whitespace")

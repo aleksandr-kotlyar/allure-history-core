@@ -2,6 +2,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 import json
+from unittest.mock import Mock
 
 from botocore.exceptions import ClientError
 import pytest
@@ -78,7 +79,7 @@ def clean(client, *, apply=True, path=GROUP):
     s3.cleanup(args, client)
 
 
-def test_preview_never_writes_or_locks(tmp_path, capsys):
+def test_preview_never_writes(tmp_path, capsys):
     client = seed(tmp_path)
     before = deepcopy(client.objects)
     clean(client, apply=False)
@@ -108,18 +109,19 @@ def test_cleanup_without_expired_rows_only_reads_the_index(tmp_path, monkeypatch
     assert not client.listings and not client.writes
 
 
-def test_cleanup_rechecks_index_changed_before_lock(tmp_path, monkeypatch):
+def test_cleanup_rechecks_index_changed_between_get_and_listing(tmp_path, monkeypatch):
     client = seed(tmp_path)
     page = ROOT + "index.html"
-    put = client.put_object
+    get = client.get_object
 
-    def publish_before_lock(**kwargs):
-        if kwargs["Key"].endswith("/groups/" + GROUP):
+    def change_index(**kwargs):
+        response = get(**kwargs)
+        if client.reads == [page]:
             for key in (page, ROOT + "job_1/.modified_at"):
                 client.add(key, client.objects[key]["body"].replace(OLD.encode(), b"2026-03-01T00:00:00Z"))
-        return put(**kwargs)
+        return response
 
-    monkeypatch.setattr(client, "put_object", publish_before_lock)
+    monkeypatch.setattr(client, "get_object", change_index)
     clean(client)
     assert client.reads == [page, page]
     assert not any(key.startswith(ROOT) for _, key in client.writes)
@@ -290,7 +292,7 @@ def test_cleanup_stops_on_list_error(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("path", [
     "", "/", "  ", "../app", "/dev", "dev/*", "dev/job_1", "dev/latest", "dev/../bad",
-    "dev//a", "dev/evil\\x", "dev/2026-10-26_09-00-00", s3.LOCK_DIR, s3.LOCK_DIR + "/groups",
+    "dev//a", "dev/evil\\x", "dev/2026-10-26_09-00-00", s3.LEGACY_LOCK_DIR, s3.LEGACY_LOCK_DIR + "/groups",
 ])
 def test_exact_namespace_required(tmp_path, path):
     client = MemoryS3()
@@ -299,14 +301,19 @@ def test_exact_namespace_required(tmp_path, path):
     assert not client.writes and not client.listings and not client.reads
 
 
-def test_cleanup_respects_active_publisher(tmp_path, monkeypatch):
+def test_cleanup_ignores_legacy_locks(tmp_path, monkeypatch):
     client = seed(tmp_path)
-    monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
-    with s3.publish_lock(client, "reports", s3.group_lock_key("archive/", Path(GROUP))):
-        before = deepcopy(client.objects)
-        with pytest.raises(TimeoutError):
-            clean(client)
-        assert before == client.objects and not client.listings
+    prefix = "archive/.allure-history-locks/"
+    client.add(prefix + "groups/" + GROUP, b"stale")
+    client.add(prefix + "parents", b"stale")
+    head = Mock(wraps=client.head_object)
+    monkeypatch.setattr(client, "head_object", head)
+
+    clean(client)
+    assert not any(key.startswith(ROOT) for key in client.objects)
+    keys = client.reads + [call.kwargs["Key"] for call in head.call_args_list]
+    keys += [key for _, key in client.writes] + [path for path, _ in client.listings]
+    assert not any(key.startswith(prefix) for key in keys)
 
 
 def test_cleanup_refuses_corrupt_navigation_or_foreign_history(tmp_path):
@@ -713,20 +720,21 @@ def test_retry_finishes_interrupted_empty_parent_update(tmp_path, failed):
     assert b"app/" in client.objects["archive/dev/index.html"]["body"]
 
 
-def test_retry_does_not_unlink_a_namespace_recreated_before_the_lock(tmp_path, monkeypatch):
+def test_retry_does_not_unlink_a_namespace_recreated_during_parent_read(tmp_path, monkeypatch):
     client = seed(tmp_path)
     original = deepcopy(client.objects)
     client.fail_key = PARENT + "index.html"
     with pytest.raises(RuntimeError, match="interrupted upload"):
         clean(client)
-    put = client.put_object
+    get = client.get_object
 
     def recreate(**kwargs):
-        if kwargs["Key"].endswith("/groups/" + GROUP):
+        response = get(**kwargs)
+        if kwargs["Key"] == PARENT + "index.html":
             client.objects.update(original)
-        return put(**kwargs)
+        return response
 
-    monkeypatch.setattr(client, "put_object", recreate)
+    monkeypatch.setattr(client, "get_object", recreate)
     with pytest.raises(RuntimeError, match="Parent changed"):
         clean(client)
     assert client.objects == original

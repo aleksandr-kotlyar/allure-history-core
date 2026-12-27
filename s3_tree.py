@@ -15,8 +15,8 @@ import generate_index as gui
 from generate_index import read_inline
 
 
-LOCK_DIR = ".allure-history-locks"
-GROUP_LOCKS = LOCK_DIR + "/groups/"
+# Keep old lock objects out of archive navigation.
+LEGACY_LOCK_DIR = ".allure-history-locks"
 MAX_SUMMARY_BYTES = 2_000_000
 MAX_NAVIGATION_BYTES = gui.MAX_NAVIGATION_BYTES
 MAX_TIMESTAMP_BYTES = 64_000
@@ -75,7 +75,7 @@ def directory_listing(client, bucket: str, prefix: str, *, raw=False, root=False
                 raise ValueError(f"Expected one directory level: {key!r}")
             folders.add(key)
     if root:
-        folders.discard(LOCK_DIR)
+        folders.discard(LEGACY_LOCK_DIR)
     return files, folders
 
 
@@ -173,11 +173,6 @@ class SparseTree:
         try:
             data = self.read_metadata(key, inline=True)
             if key not in self.metadata_etags:
-                # A sibling may have staged files but not yet committed its first report.
-                if head_if_present(self.client, self.bucket, self.prefix + GROUP_LOCKS + folder.as_posix()):
-                    local = self.public / folder
-                    local.rmdir()
-                    return True
                 return False
             if data is not None:
                 record = json.loads(data)
@@ -311,7 +306,7 @@ class SparseTree:
         return entries
 
     def preflight(self) -> bool:
-        """Reuse a complete, locked namespace index. Otherwise prepare live discovery."""
+        """Reuse a complete namespace index. Otherwise prepare live discovery."""
         files, folders = self.listings[self.group]
         rows = self.read_rows(self.group)
         if (rows and rows.keys() == folders - gui.HIDDEN_INDEX_ENTRIES
@@ -354,8 +349,7 @@ class SparseTree:
         if before.get(gui.INDEX_FILENAME, {}).get("ETag") == (page or {}).get("ETag"):
             return
         if folder in self.group.parents and not current:
-            # Cleanup may retire an empty parent while a new sibling is being
-            # generated. Registration rebuilds it under the structural lock.
+            # Registration can reconstruct a missing parent index.
             return
         if page:
             key = self.key(folder, gui.INDEX_FILENAME)

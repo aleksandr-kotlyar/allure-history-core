@@ -2,12 +2,19 @@
 
 ## Unreleased
 
+### Changed
+
+- **Breaking for S3 writers** — serialize publication and `cleanup --apply`
+  in one CI group per archive before upgrading. Core no longer acquires
+  namespace or parent locks in S3. Remove `ALLURE_HISTORY_S3_LOCK_TIMEOUT`
+  and `ALLURE_HISTORY_LOCK_TIMEOUT` from CI. See [#21](https://gitlab.com/aleksandr-kotlyar/allure-history-core/-/issues/21).
+
 ### Removed
 
 - Removed the standalone S3 `index` and `refresh-gui` commands and the
   `allure-history-s3-refresh-gui` wrapper. Remove standalone navigation jobs
-  before upgrading. The publisher and cleanup update navigation under the
-  namespace and parent locks. Local `allure-history index` remains available.
+  before upgrading. The publisher and cleanup update navigation.
+  Local `allure-history index` remains available.
 
 ## 2026.14.0
 

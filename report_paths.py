@@ -14,7 +14,7 @@ def report_timestamp() -> str:
 
 
 def select_report_name(report_id, fmt, sha, occupied, previous_id):
-    """Call under the namespace lock. A retry takes precedence over a format change."""
+    """A retry takes precedence over a format change."""
     job = "job_" + path_segment(report_id, "report ID")
     if fmt not in ("job", "datetime", "datetime-hash"):
         raise ValueError(f"Unknown report name format: {fmt}")
