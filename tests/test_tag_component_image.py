@@ -14,7 +14,7 @@ DIGEST = "sha256:" + hashlib.sha256(MANIFEST).hexdigest()
 
 
 def test_reads_the_published_commit_and_checks_all_templates(monkeypatch):
-    pins = {"allure-history-gitlab": DIGEST, "allure-history-s3": DIGEST, "allure-history-s3-index": DIGEST}
+    pins = {"allure-history-gitlab": DIGEST, "allure-history-s3": DIGEST}
 
     monkeypatch.setattr(tags, "registry_headers", lambda: {})
 

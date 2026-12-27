@@ -40,7 +40,7 @@ def component_digest(version, sha):
         raise ValueError("Published component does not match the triggering commit")
 
     pins = set()
-    for template in ("allure-history-gitlab", "allure-history-s3", "allure-history-s3-index"):
+    for template in ("allure-history-gitlab", "allure-history-s3"):
         url = f"{COMPONENT}/repository/files/templates%2F{template}.yml/raw?ref={sha}"
         pins_in_file = PIN.findall(fetch(url).decode())
         if len(pins_in_file) != 1:

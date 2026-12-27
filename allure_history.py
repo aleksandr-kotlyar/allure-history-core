@@ -263,8 +263,7 @@ def build_report(args: argparse.Namespace) -> int:
     modified_at = args.modified_at or utc_timestamp()
     marker = f"{modified_at}\n"
     if DATED_REPORT.fullmatch(report_name):
-        # The first line remains the timestamp for older readers. Refresh can
-        # reconstruct retry identity without reading attachments or trend data.
+        # A retry can recover the report ID even if the group index is missing.
         marker += f"report_id={report_id}\n"
     (generated_report_dir / ".modified_at").write_text(marker, encoding="utf-8")
     check_retention(group_dir, generated_report_dir, args.reports_to_keep)

@@ -142,8 +142,8 @@ A group cannot pass through an existing report, file, or symlink.
 The CI adapters accept `ALLURE_HISTORY_GROUP_PATH`. Their GitLab component,
 GitHub action, and reusable workflow expose it as `group-path`. Use CI variables
 in GitLab and expressions such as `${{ github.event.repository.name }}` in
-GitHub; no separate tree schema is required. The same generated tree can be
-uploaded to storage and indexed by the existing S3 navigation command.
+GitHub. The S3 publisher updates the navigation for this path when it uploads
+a report.
 
 Public smoke checks accept the same path:
 
@@ -262,9 +262,8 @@ namespace, history and target report. The index write still checks its ETag.
 Only new or invalid rows need individual report metadata. The first publication
 without a usable index discovers the reports once. A retry rebuilds its row from the replacement report. After a successful
 publication Core retires verified sidecars. A failure at this last step leaves
-the new report, trend and index published together. After editing files inside an indexed report outside Core,
-run `refresh-gui` before the next publication. The parent listing cannot
-detect changes inside an existing prefix.
+the new report, trend and index published together. The publisher reuses indexed metadata for other reports.
+Republish a report with its original ID to update its entry after a change.
 
 Core migrates a page when it writes that page. It verifies the uploaded HTML
 before deleting a recognised legacy JSON file with its original ETag.
@@ -282,11 +281,22 @@ Core deletes obsolete files inside that report, including leftovers from
 interrupted uploads and legacy files. Reserve that path exclusively for Core.
 Schedule cleanup separately according to your storage policy.
 
-Publication requires a **dedicated non-root prefix**, exclusively owned by this
-tree. Do not choose a prefix containing unrelated storage, or use overlapping
-prefixes for independent publishers. All publishers must share the same prefix
-and conditional lock, including the navigation commands below. AWS credentials,
-endpoint and addressing-style configuration use the standard boto3 chain.
+Publication requires a **dedicated non-root prefix**. All publishers and cleanup
+jobs for the same tree must use the same prefix. Avoid overlapping prefixes.
+The S3 endpoint must enforce conditional writes and deletes through
+`If-Match` and `If-None-Match`. Set `--public-url` to the public address of that
+prefix. Keep AWS credentials in the CI job.
+
+The credential chain and endpoint settings are the standard
+[boto3 configuration](https://docs.aws.amazon.com/boto3/latest/guide/credentials.html).
+Use `AWS_ENDPOINT_URL_S3` or a shared AWS config for an S3-compatible endpoint.
+For path-style addressing, add the following to the shared config.
+
+```ini
+[default]
+s3 =
+    addressing_style = path
+```
 
 If the prefix is busy, the next job retries once per second for up to 300 seconds.
 Set `ALLURE_HISTORY_S3_LOCK_TIMEOUT` to a whole number of seconds in the job
@@ -297,14 +307,13 @@ acquired, `publish-job` reads the latest history.
 Each group holds its own conditional lock from history retrieval through
 publication. Different groups can generate reports and upload assets concurrently.
 An established namespace updates its own index and latest link under its
-group lock. Structural changes also take the shared parent lock. Retries of a live report also defer its timestamp and summary
-until this point. Scoped navigation updates acquire the affected group locks and the parent
-lock. A full archive refresh takes the maintenance lock and
-waits for active publishers to finish.
-Pause publication and scheduled cleanup for the prefix during an upgrade.
-Update publishers, refresh jobs and cleanup jobs together. Older readers
-that require directory or latest timestamps can reject the new indexes
-even during a cleanup preview.
+group lock. Structural changes also take the shared parent lock. A retry of
+a live report defers the timestamp and summary until the entry page is ready.
+
+Before upgrading, pause publication and cleanup for the prefix. Stop any
+jobs that rebuild S3 navigation separately and remove them from CI. Upgrade
+all writers together before resuming. Older jobs may use incompatible locks
+or expect timestamps on directory and latest entries.
 
 On failure, Core attempts to restore shared history and navigation. It
 overwrites the report in place without downloading a backup. A failed
@@ -312,8 +321,8 @@ replacement can leave a mixture of old and new files at the published URL.
 Retry with the same report ID in a clean workspace to repair it.
 
 Reserve `.allure-history-locks/` at the archive root for
-`groups/<group path>` and `parents`. The archive-wide maintenance lock is
-`.allure-history-index.lock`. Confirm that the owner has stopped before removing a stale lock.
+`groups/<group path>` and `parents`. Locks do not expire automatically.
+Confirm that the owner has stopped before removing a stale lock.
 
 S3 publication is atomic per object, not per report tree. A failed transfer can
 leave partial new report files; old report retention and history are not advanced
@@ -323,28 +332,6 @@ in a clean local workspace. Keep snapshot IDs unique across jobs/projects sharin
 a group. Stop other publishers before inspecting a lock left by a killed job.
 
 The GitLab `allure-history-s3` component and GitHub `s3` action expose this flow.
-The separate `allure-history-s3-index` component and `s3-index` action manage
-navigation for reports produced elsewhere.
-
-Refresh GUI throughout an existing archive explicitly, for example after changing
-its appearance or importing reports outside the publisher:
-
-```bash
-allure-history-s3-refresh-gui \
-  --s3-uri s3://reports/team/project \
-  --public-url https://reports.example.test/team/project \
-  --output-dir allure-gui-refresh
-```
-
-This script rebuilds all navigation HTML, latest pointers and report rows
-from storage without transferring report bodies or history. It publishes only
-changed pages and keeps the generated HTML under `allure-gui-refresh/public/`.
-Use `allure-history-s3 index` for a read-only preview.
-
-A point refresh reuses the direct child shortcuts in the embedded index.
-For legacy indexes without these shortcuts, use `--recursive true` on the
-project once to discover them. A custom snapshot name such as `run-blue`
-also needs a recursive refresh to identify the report.
 
 ## Cleaning up S3 by age
 
@@ -372,7 +359,8 @@ report contents. It keeps history while at least one report remains.
 
 Mixed trees are skipped. Cleanup refuses truncated indexes and stops if
 the namespace contains unrecognized files outside report prefixes.
-A missing index in a nonempty namespace requires a targeted `refresh-gui`.
+If a nonempty namespace has no index, cleanup stops. Publish a report in
+that namespace to rebuild its index before retrying cleanup.
 
 Cleanup deletes expired reports before updating navigation. Each delete
 checks the listed ETag. When the last report expires, Core removes the
@@ -385,78 +373,6 @@ After an interruption, retry `cleanup --apply` with the same path and cutoff.
 Core skips expired prefixes already gone. If the namespace is gone but the
 parent index still lists it as a namespace, the retry finishes the parent
 update under lock. A completed cleanup can be repeated without writes.
-
-## Existing reports in S3
-
-The `allure-history-s3` adapter handles S3 I/O; the index generator stays local.
-It uses boto3's normal AWS credential/configuration chain, including profiles,
-workload identity and `AWS_ENDPOINT_URL_S3` for compatible endpoints.
-
-Generate a local HTML preview without writing to S3.
-
-```bash
-ALLURE_HISTORY_SHOW_FOOTER=false allure-history-s3 index \
-  --s3-uri s3://reports/team/project \
-  --public-url https://reports.example.test/team/project \
-  --public-title "Project reports" \
-  --output-dir allure-navigation
-```
-
-`--public-url` must correspond to the selected S3 prefix; it need not resemble
-the bucket address. Bucket-root indexing is supported without bucket-wide
-synchronisation or deletion. Prefer a dedicated prefix when a smaller scope is
-sufficient. All publishers of the same navigation tree must use the same prefix.
-The S3 adapter hides the intro by default; the existing environment switch can
-enable it explicitly.
-
-Paths are existing object keys, not a template to expand. The adapter discovers
-groups recursively and stops at each report; environment, project, namespace,
-branch and report naming are not prescribed. Existing URLs remain unchanged.
-For example, both `dev/main/job_123/` and
-`dev/project/namespace/2026-10-26_09-00-00/` can live below the selected root.
-Unknown report names need the usual Allure `index.html` and `widgets/` or `data/`
-markers. Renaming reports or generating new reports into a custom layout is a
-separate operation, outside this navigation command.
-
-The credential chain and endpoint settings are the standard
-[boto3 configuration](https://docs.aws.amazon.com/boto3/latest/guide/credentials.html).
-Use `AWS_ENDPOINT_URL_S3` or a shared AWS config for an S3-compatible endpoint.
-For an endpoint requiring path-style addressing, the shared config can contain:
-
-```ini
-[default]
-s3 =
-    addressing_style = path
-```
-
-The public URL is independently configured because a CDN, reverse proxy or
-static website address can differ from the S3 API endpoint. The browser only
-needs access to the public reports; AWS credentials stay in the publishing job.
-
-Only the object listing, summaries, time metadata, and navigation objects being
-replaced are downloaded. Original report HTML, attachments, executor files, and
-history are never downloaded or uploaded. Missing summary data stays `n/a`.
-The adapter keeps neighbouring projects, namespaces, and empty indexed groups.
-For unnamed-time reports it falls back to the actual S3 index object's
-LastModified time, never the local fetch time.
-
-Open `allure-navigation/public/index.html` to review the preview. To publish,
-run `allure-history-s3 refresh-gui` with the same settings and an empty output
-directory. It regenerates navigation from current S3 data in a single run.
-
-Core checks the source keys and ETags under lock before writing. It
-conditionally writes changed pages and removes verified legacy
-JSON files. New HTML uses `text/html; charset=utf-8` and `Cache-Control: no-cache`.
-The endpoint must enforce conditional writes and deletes
-(`If-Match` and `If-None-Match`). A full refresh waits for active publishers.
-Scoped refreshes coordinate with publishers in the affected namespaces.
-
-Publication is atomic per object. An interruption can leave some pages
-updated. A killed process can leave
-`.allure-history-index.lock`. Confirm that no publisher is running before
-removing that exact lock. Locks do not expire automatically.
-If external publishers add reports during publication, refresh navigation
-to include them.
 
 ## Development
 
@@ -531,19 +447,3 @@ Use `ALLURE_REPORT_NAME_FORMAT` and `ALLURE_UPSTREAM_SHA` with the GitLab
 and GitHub adapters. Timestamps in paths use UTC at generation time. The same report ID
 in the same group reuses its URL. Dated snapshots keep the ID on line two
 of the existing `.modified_at` marker so a rebuilt index preserves retries.
-
-### Repairing navigation in one location
-
-```sh
-allure-history-s3 refresh-gui --s3-uri s3://reports/team \
-  --public-url https://reports.example/team --output-dir repair \
-  --path dev/app --recursive false
-```
-
-With a path, recursion defaults to false. Use `/` for the archive root.
-`ALLURE_INDEX_PATH` and `ALLURE_INDEX_RECURSIVE` provide the same options.
-Without either, legacy CLI calls still process the full prefix. Use `index`
-to preview HTML locally. A point refresh lists direct children and may read
-direct reports, but never inspects child namespace indexes. Repair those by
-path or select recursion. A targeted project refresh accepts `ALLURE_DEFAULT_NS`
-to change the primary branch. A broader refresh preserves each saved choice.

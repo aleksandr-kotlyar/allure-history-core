@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
@@ -27,7 +26,7 @@ from ci_adapter import env_or, output_file_path, report_group, report_name as jo
 import generate_index as gui
 import s3_cleanup as retention
 from s3_transfer import HTML_HEADERS, ReportTransfers
-from s3_tree import (GROUP_LOCKS, LOCK_DIR, LOCK_NAME, IndexChanged, MAX_NAVIGATION_BYTES, SparseTree,
+from s3_tree import (GROUP_LOCKS, LOCK_DIR, IndexChanged, MAX_NAVIGATION_BYTES, SparseTree,
                      directory_listing, head_if_present, inventory, relative_key)
 
 PARENT_LOCK = LOCK_DIR + "/parents"
@@ -109,248 +108,6 @@ def read_object(client, bucket: str, key: str) -> tuple[bytes, dict]:
         response["Body"].close()
 
 
-def materialize(client, bucket: str, prefix: str, objects: dict, source: Path) -> list[str]:
-    """Fetch metadata only; report index bodies and attachments stay in S3."""
-    markers = set()
-    for key in objects:
-        parts = PurePosixPath(key).parts
-        for position, part in enumerate(parts[:-1]):
-            if part in {"widgets", "data"}:
-                markers.add(PurePosixPath(*parts[:position]))
-    reports = []
-    report_paths = set()
-    for key in sorted(objects, key=lambda value: (value.count("/"), value)):
-        path = PurePosixPath(key)
-        parent = path.parent
-        if path.name != gui.INDEX_FILENAME or parent == PurePosixPath("."):
-            continue
-        if any(part in {"history", ".history", "latest"} for part in parent.parts):
-            continue
-        if any(ancestor in report_paths or gui.report_name(ancestor) for ancestor in parent.parents):
-            continue
-        if gui.report_name(parent) or parent in markers:
-            reports.append(parent.as_posix())
-            report_paths.add(parent)
-            local = source / parent
-            local.mkdir(parents=True, exist_ok=True)
-            (local / gui.INDEX_FILENAME).touch()
-            (local / "widgets").mkdir(exist_ok=True)
-            for suffix, limit in ((gui.SUMMARY_FILENAME, 2_000_000),
-                                  (gui.MODIFIED_AT_FILENAME, 64_000)):
-                metadata_key = (parent / suffix).as_posix()
-                item = objects.get(metadata_key)
-                if item is None or item.get("Size", 0) > limit:
-                    continue
-                data, response = read_object(client, bucket, prefix + metadata_key)
-                if response["ETag"] != item["ETag"]:
-                    raise RuntimeError("Report metadata changed during refresh")
-                destination = source / metadata_key
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(data)
-    # Keep empty neighbouring navigation groups, without traversing report internals.
-    histories, pending = set(), set()
-    for key in objects:
-        path = PurePosixPath(key)
-        if any(parent in report_paths for parent in path.parents):
-            continue
-        partial = next((p for p in reversed(path.parents) if gui.report_name(p)), None)
-        if partial is not None:
-            pending.add(partial.parent)
-            continue
-        if path.name == gui.INDEX_FILENAME and gui.LATEST_DIRNAME not in path.parts:
-            (source / path.parent).mkdir(parents=True, exist_ok=True)
-        for position, part in enumerate(path.parts[:-1]):
-            if part in {".history", "history"}:
-                group = PurePosixPath(*path.parts[:position])
-                if part == ".history":
-                    (source / group).mkdir(parents=True, exist_ok=True)
-                else:
-                    histories.add(group)
-                break
-    # Current trends may already be staged for an unfinished first report.
-    for group in histories - pending:
-        (source / group).mkdir(parents=True, exist_ok=True)
-    source.mkdir(parents=True, exist_ok=True)
-    return reports
-
-
-def index_scope(target, recursive):
-    if target is None and recursive is None:
-        return "", True  # Existing unscoped CLI.
-    if not target or target.strip() != target or any(c in target for c in "*?[]"):
-        raise ValueError("Provide a non-empty index path or / for the root")
-    if recursive not in (None, "true", "false"):
-        raise ValueError("Index recursion must be true or false")
-    scope = "" if target == "/" else report_group_path(target, "", "").as_posix() + "/"
-    if scope.startswith(LOCK_DIR + "/"):
-        raise ValueError("The S3 lock directory is reserved")
-    return scope, recursive == "true"
-
-
-def scan_index(client, bucket, prefix, scope, recursive):
-    """Use the same scope for discovery and conditional publication."""
-    base = prefix + scope
-    if gui.report_name(Path(prefix)):
-        raise ValueError("--s3-uri must select a navigation root, not an Allure report")
-    if recursive:
-        items = inventory(client, bucket, base, root=not scope)
-        if "index.html" in items and any(key.startswith(("widgets/", "data/")) for key in items):
-            raise ValueError("--s3-uri must select a navigation root, not an Allure report")
-        return {scope + k: v for k, v in items.items()}
-    files, folders = directory_listing(client, bucket, base, root=not scope)
-    if folders & {"widgets", "data"}:
-        raise ValueError("The index path must not be a report")
-    items = {scope + k: v for k, v in files.items()}
-    for name in folders:
-        path = scope + name + "/"
-        # Detect directory changes without entering a sibling.
-        items[path] = {"ETag": ""}
-        if name == "latest":
-            page = head_if_present(client, bucket, prefix + path + "index.html")
-            if page:
-                items[path + "index.html"] = page
-        elif gui.report_name(Path(name)):
-            for leaf in ("index.html", gui.MODIFIED_AT_FILENAME, gui.SUMMARY_FILENAME):
-                item = head_if_present(client, bucket, prefix + path + leaf)
-                if item:
-                    items[path + leaf] = item
-    return items
-
-
-def render_navigation(args, client, bucket, prefix, source, output, scope, recursive, objects):
-    target = source / scope
-    relative = {k[len(scope):]: v for k, v in objects.items() if not k.endswith("/")}
-    reports = materialize(client, bucket, prefix + scope, relative, target)
-    if not recursive:
-        for key in objects:
-            child = key[len(scope):].rstrip("/")
-            if (key.endswith("/") and child not in gui.HIDDEN_INDEX_ENTRIES
-                    and not gui.report_name(Path(child))):
-                (target / child).mkdir(exist_ok=True)
-    folders = gui.iter_index_folders(target) if recursive else [target]
-    previous_pages = {}
-    missing_dates = {}
-    for name in reports:
-        report = target / name
-        if not (report / gui.MODIFIED_AT_FILENAME).exists():
-            missing_dates.setdefault(report.parent, []).append(report)
-    for folder in reversed(folders):
-        key = (folder.relative_to(source) / gui.INDEX_FILENAME).as_posix()
-        if key in objects:
-            data, meta = read_object(client, bucket, prefix + key)
-            if meta["ETag"] != objects[key]["ETag"]:
-                raise RuntimeError("Index changed during refresh")
-            previous_pages[key] = data, meta
-            (folder / gui.INDEX_FILENAME).write_bytes(data)
-        # Consult the previous index before falling back to the report upload time.
-        for report in missing_dates.get(folder, ()):
-            if not gui.read_modified_at(report):
-                entry = (report.relative_to(source) / gui.INDEX_FILENAME).as_posix()
-                (report / gui.MODIFIED_AT_FILENAME).write_text(objects[entry]["LastModified"].isoformat())
-        chosen = ""
-        if getattr(args, "path", None) is not None:
-            if folder == target:
-                chosen = os.environ.get("ALLURE_DEFAULT_NS", "")
-            else:
-                chosen = gui.saved_navigation(folder).get("default_namespace") or "master"
-        links = None
-        if not recursive:
-            record = gui.saved_navigation(folder)
-            known = record.get("links", {})
-            children = {p.name for p in folder.iterdir() if p.is_dir() and p.name not in gui.HIDDEN_INDEX_ENTRIES}
-            children.difference_update(reports)
-            if children.intersection(record.get("reports", {})):
-                raise ValueError("Custom report names require --recursive true")
-            # A point refresh cannot tell which unindexed prefixes have an alias.
-            links = {name: known[name] for name in children if isinstance(known, dict)
-                     and known.get(name) in ("project", "namespace")}
-        gui.index_folder(folder, root=source, output_dir=output / "public", links=links,
-                         report_base_url=args.public_url.rstrip("/"), default_ns=chosen)
-        alias = (folder.relative_to(source) / "latest/index.html").as_posix()
-        destination = output / "public" / alias
-        if alias in objects and not destination.exists():
-            body, meta = read_object(client, bucket, prefix + alias)
-            if meta["ETag"] != objects[alias]["ETag"]:
-                raise RuntimeError("Alias changed during refresh")
-            if gui.managed_alias(body):
-                previous_pages[alias] = body, meta
-                destination.parent.mkdir(exist_ok=True)
-                destination.write_bytes(gui.EMPTY_LATEST)
-    return [scope + name for name in reports], previous_pages
-
-
-@dataclass
-class Navigation:
-    bucket: str
-    prefix: str
-    scope: str
-    recursive: bool
-    public: Path
-    reports: list[str]
-    children: list[str]
-    versions: dict[str, str]
-    pages: list[str]
-    deletions: list[str]
-
-
-def prepare(args, client) -> Navigation:
-    bucket, prefix = storage_location(args.s3_uri)
-    http_base_url(args.public_url)
-    output = Path(args.output_dir).resolve()
-    if output.exists() and any(output.iterdir()):
-        raise ValueError("--output-dir must be empty")
-    output.mkdir(parents=True, exist_ok=True)
-    scope, recursive = index_scope(getattr(args, "path", None), getattr(args, "recursive", None))
-    objects = scan_index(client, bucket, prefix, scope, recursive)
-    if scope and not objects:
-        raise ValueError(f"No data at index path {scope}")
-    previous_title = gui.PUBLIC_TITLE
-    intro = os.environ.get(gui.SHOW_INTRO_ENV)
-    try:
-        if intro is None:
-            os.environ[gui.SHOW_INTRO_ENV] = "false"
-        gui.PUBLIC_TITLE = args.public_title
-        with TemporaryDirectory() as source:
-            reports, previous_pages = render_navigation(
-                args, client, bucket, prefix, Path(source), output, scope, recursive, objects)
-    finally:
-        gui.PUBLIC_TITLE = previous_title
-        if intro is None:
-            os.environ.pop(gui.SHOW_INTRO_ENV, None)
-
-    public = output / "public"
-    pages, deletions = [], []
-    report_paths = set(reports)
-    for path in sorted(p for p in public.rglob(gui.INDEX_FILENAME) if p.is_file()):
-        key = relative_key(path.relative_to(public).as_posix())
-        folder = PurePosixPath(key).parent
-        if (not key.startswith(scope) or not path.resolve().is_relative_to(public)
-                or (not recursive and key[len(scope):] not in {gui.INDEX_FILENAME, "latest/index.html"})
-                or any(p.name in {"history", ".history"} or p.as_posix() in report_paths
-                       for p in PurePosixPath(key).parents)):
-            raise ValueError(f"Outside the requested navigation scope: {key}")
-        if key in objects:
-            body, response = previous_pages.get(key) or read_object(client, bucket, prefix + key)
-            if response["ETag"] != objects[key]["ETag"]:
-                raise RuntimeError("Navigation changed during refresh")
-            if body == path.read_bytes() and all(response.get(k) == v for k, v in HTML_HEADERS.items()):
-                continue
-        pages.append(key)
-        legacy = str(folder / gui.NAVIGATION_METADATA_FILENAME)
-        if (folder.name != gui.LATEST_DIRNAME and legacy in objects
-                and legacy_navigation(client, bucket, prefix + legacy, objects[legacy])):
-            deletions.append(legacy)
-
-    children = []
-    if not recursive and not reports:
-        children = sorted(name.rstrip("/") for name in objects
-                          if name.endswith("/") and Path(name).name not in gui.HIDDEN_INDEX_ENTRIES
-                          and not gui.report_name(Path(name)))
-    versions = {key: item["ETag"] for key, item in objects.items()}
-    print(f"Navigation preview: {public} ({len(pages)} changed pages, {len(deletions)} legacy files to remove)")
-    return Navigation(bucket, prefix, scope, recursive, public, reports, children, versions, pages, deletions)
-
-
 def lock_attempts(bucket: str, key: str):
     value = env_or("ALLURE_HISTORY_S3_LOCK_TIMEOUT", env_or("ALLURE_HISTORY_LOCK_TIMEOUT", "300"))
     if not value.isdecimal():
@@ -375,8 +132,7 @@ def group_lock_key(prefix, group):
 
 
 @contextmanager
-def publish_lock(client, bucket: str, prefix: str, *, name=LOCK_NAME, group=None, check_gate=True):
-    key = group_lock_key(prefix, group) if group is not None else prefix + name
+def publish_lock(client, bucket: str, key: str):
     owner = uuid4().hex.encode()
     for _ in lock_attempts(bucket, key):
         try:
@@ -388,61 +144,10 @@ def publish_lock(client, bucket: str, prefix: str, *, name=LOCK_NAME, group=None
                 raise
             continue
         try:
-            # Announce the group before checking the maintenance lock. A
-            # concurrent refresh either sees this marker or holds the gate.
-            if group is not None and check_gate and head_if_present(client, bucket, prefix + LOCK_NAME):
-                continue
             yield
             return
         finally:
             client.delete_object(Bucket=bucket, Key=key, IfMatch=response["ETag"])
-
-
-@contextmanager
-def navigation_lock(client, bucket, prefix):
-    with publish_lock(client, bucket, prefix):
-        groups = prefix + GROUP_LOCKS
-        for _ in lock_attempts(bucket, groups):
-            pages = client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=groups)
-            if not any(page.get("Contents") for page in pages):
-                with publish_lock(client, bucket, prefix, name=PARENT_LOCK):
-                    yield
-                return
-
-
-def publish_navigation(navigation: Navigation, client) -> None:
-    bucket, prefix = navigation.bucket, navigation.prefix
-    scope, recursive = navigation.scope, navigation.recursive
-    with ExitStack() as locks:
-        if recursive and not scope:
-            locks.enter_context(navigation_lock(client, bucket, prefix))
-        else:
-            # Once the first group is held, maintenance waits for us. Waiting
-            # for its gate again while taking the remaining groups would deadlock.
-            groups = sorted({Path(report).parent for report in navigation.reports})
-            for i, group in enumerate(groups):
-                locks.enter_context(publish_lock(client, bucket, prefix, group=group, check_gate=i == 0))
-            locks.enter_context(publish_lock(client, bucket, prefix, name=PARENT_LOCK))
-        # Check first uploads before the final LIST. A failed publisher
-        # removes its staged prefix before releasing the group lock.
-        for name in navigation.children:
-            if head_if_present(client, bucket, group_lock_key(prefix, Path(name))):
-                raise RuntimeError(f"Publication in progress at {name}. Retry refresh-gui")
-        objects = scan_index(client, bucket, prefix, scope, recursive)
-        if {key: item["ETag"] for key, item in objects.items()} != navigation.versions:
-            raise RuntimeError("Source tree changed. Retry refresh-gui")
-
-        for key in navigation.pages:
-            condition = {"IfMatch": objects[key]["ETag"]} if key in objects else {"IfNoneMatch": "*"}
-            client.put_object(Bucket=bucket, Key=prefix + key, Body=(navigation.public / key).read_bytes(),
-                              **HTML_HEADERS, **condition)
-        for key in navigation.deletions:
-            page = str(PurePosixPath(key).with_name(gui.INDEX_FILENAME))
-            if not legacy_navigation(client, bucket, prefix + key, objects[key]):
-                raise RuntimeError(f"Legacy navigation changed: {key}")
-            verify_index(client, bucket, prefix + page, navigation.public / page)
-            client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=objects[key]["ETag"])
-    print(f"Published {len(navigation.pages)} navigation pages")
 
 
 def transfer_files(operation, files) -> None:
@@ -458,7 +163,7 @@ def protect_files(client, bucket, prefix, headers, files, transfers, backup, *, 
         path = backup / key
         folder = Path(key).parent
         cached = navigation.listings.get(folder, ({},))[0].get(gui.INDEX_FILENAME)
-        # A refresh can replace the index after preflight. Reuse only the exact version.
+        # A sibling may have updated the parent index since preflight.
         version = (prefix + key, cached["ETag"]) if cached else None
         if version in navigation.page_headers:
             meta = navigation.page_headers[version]
@@ -639,19 +344,19 @@ def publish_job(args, client=None, credentials=None) -> None:
         transfer_files(delete, sorted(names))
 
     history_scope = (group / "history").as_posix()
-    with TemporaryDirectory() as directory, publish_lock(client, bucket, prefix, group=group):
+    with TemporaryDirectory() as directory, publish_lock(client, bucket, group_lock_key(prefix, group)):
         backup = Path(directory)
         tree = SparseTree(client, bucket, prefix, public, group, report_name)
         files, folders, _ = tree.list_folder(group)
         if ((files or folders) and (gui.INDEX_FILENAME not in files or gui.LATEST_DIRNAME not in folders)
                 and head_if_present(client, bucket, prefix + PARENT_LOCK)):
             # A sibling may be completing legacy registration.
-            with publish_lock(client, bucket, prefix, name=PARENT_LOCK):
+            with publish_lock(client, bucket, prefix + PARENT_LOCK):
                 tree.list_folder(group)
         try:
             tree.read_rows(group)
         except IndexChanged:
-            # A refresh committed its new page between LIST and GET.
+            # The index changed between LIST and GET.
             tree.check_unchanged()
         report_name = tree.select_snapshot(
             provider.job_id(), getattr(args, "report_name_format", None) or env_or("ALLURE_REPORT_NAME_FORMAT", "job"),
@@ -676,7 +381,7 @@ def publish_job(args, client=None, credentials=None) -> None:
             except IndexChanged:
                 # A sibling may still be filling a missing legacy index. Distinguish
                 # that transient state from an unmanaged edit before uploading.
-                with publish_lock(client, bucket, prefix, name=PARENT_LOCK):
+                with publish_lock(client, bucket, prefix + PARENT_LOCK):
                     tree.check_unchanged()
             for key, objects in previous.items():
                 current = inventory(client, bucket, prefix + key + "/", include_markers=True)
@@ -691,8 +396,8 @@ def publish_job(args, client=None, credentials=None) -> None:
         with ExitStack() as cleanup, ExitStack() as navigation:
             live = gui.INDEX_FILENAME in previous[scope]
             try:
-                # A live retry remains visible to a concurrent navigation refresh.
-                # Commit the fields it reads together with the entry page.
+                # A sibling registering a new group may read this report.
+                # Defer the visible metadata until the entry page is ready.
                 assets = files - {gui.INDEX_FILENAME}
                 deferred = set()
                 if live:
@@ -704,7 +409,7 @@ def publish_job(args, client=None, credentials=None) -> None:
                     if not deferred:
                         upload(snapshot / gui.INDEX_FILENAME)
                     if Path() in tree.force:
-                        navigation.enter_context(publish_lock(client, bucket, prefix, name=PARENT_LOCK))
+                        navigation.enter_context(publish_lock(client, bucket, prefix + PARENT_LOCK))
                     if not indexed:
                         tree.restore()
                     gui.validate_namespace(public, group)
@@ -737,10 +442,13 @@ def publish_job(args, client=None, credentials=None) -> None:
 def cleanup(args, client):
     """Expire individual reports. Only the last one needs the structural lock."""
     bucket, prefix = storage_location(args.s3_uri)
-    scope, _ = index_scope(args.path, "false")
-    if not scope or not prefix:
+    path = args.path
+    if not prefix or not path or path != path.strip() or any(c in path for c in "*?[]"):
         raise ValueError("Cleanup requires an exact namespace under a dedicated S3 prefix")
-    group = Path(scope)
+    group = report_group_path(path, "", "")
+    if group.parts[0] == LOCK_DIR:
+        raise ValueError("The S3 lock directory is reserved")
+    scope = group.as_posix() + "/"
     cutoff = gui.parse_modified_at(args.before)
     if cutoff is None or cutoff.tzinfo is None:
         raise ValueError("--before must be an ISO 8601 timestamp with timezone")
@@ -761,7 +469,7 @@ def cleanup(args, client):
 
     def navigation(path, files):
         if "index.html" not in files:
-            raise ValueError(f"Missing index in {path}. Run targeted refresh-gui")
+            raise ValueError(f"Missing index in {path}")
         page = checked_read(path + "index.html", files["index.html"])
         legacy = None
         name = gui.NAVIGATION_METADATA_FILENAME
@@ -805,7 +513,7 @@ def cleanup(args, client):
         desired = new_alias.read_bytes() if new_alias.exists() else gui.EMPTY_LATEST
         if alias in files:
             current = checked_read(path + alias, files[alias])
-            # Scoped refresh uses absolute URLs, publication uses relative ones.
+            # Earlier indexes may use absolute URLs for the same report.
             target = desired.partition(b'<link rel="canonical" href="../')[2].partition(b'"')[0]
             absolute = current.partition(b'<link rel="canonical" href="')[2].partition(b'"')[0]
             same_target = (target and absolute.startswith((b"https://", b"http://"))
@@ -828,7 +536,7 @@ def cleanup(args, client):
 
     def prepare_parent(work, files, folders, record):
         if record["reports"]:
-            raise ValueError(f"Mixed parent at {parent_path}. Run targeted refresh-gui")
+            raise ValueError(f"Mixed parent at {parent_path}")
         if "latest" in folders:
             key = parent_path + "latest/index.html"
             item = head_if_present(client, bucket, key)
@@ -843,14 +551,14 @@ def cleanup(args, client):
         # A previous cleanup may have removed the namespace before its parent PUT failed.
         files, folders = listing(parent_path)
         if group.name in folders:
-            raise ValueError(f"Missing index in {base}. Run targeted refresh-gui")
+            raise ValueError(f"Missing index in {base}")
         if "index.html" not in files:
             return
         record = navigation(parent_path, files)
         if record.get("links", {}).get(group.name) != "namespace":
             return
-        with (publish_lock(client, bucket, prefix, group=group),
-              publish_lock(client, bucket, prefix, name=PARENT_LOCK),
+        with (publish_lock(client, bucket, group_lock_key(prefix, group)),
+              publish_lock(client, bucket, prefix + PARENT_LOCK),
               TemporaryDirectory() as work):
             if listing(parent_path) != (files, folders):
                 raise RuntimeError(f"Parent changed during cleanup: {parent_path}")
@@ -865,7 +573,7 @@ def cleanup(args, client):
         if error.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
             if args.apply:
                 return finish_parent_update()
-            raise ValueError(f"Missing index in {base}. Run targeted refresh-gui") from error
+            raise ValueError(f"Missing index in {base}") from error
         raise
     with closing(response["Body"]) as stream:
         raw = gui.read_inline(stream)
@@ -883,7 +591,7 @@ def cleanup(args, client):
         return
 
     with ExitStack() as locks:
-        locks.enter_context(publish_lock(client, bucket, prefix, group=group))
+        locks.enter_context(publish_lock(client, bucket, group_lock_key(prefix, group)))
         files, folders = listing(base)
         children = folders - {"history", ".history", "latest"}
         if any(not gui.report_name(Path(name)) for name in children):
@@ -902,7 +610,7 @@ def cleanup(args, client):
         retention.check_reports(record, folders.union(candidates))
         remaining = children.difference(candidates)
         if not remaining:
-            locks.enter_context(publish_lock(client, bucket, prefix, name=PARENT_LOCK))
+            locks.enter_context(publish_lock(client, bucket, prefix + PARENT_LOCK))
         services = folders - children if not remaining else folders & {"latest"}
         if not managed(base, files, services):
             raise ValueError(f"Unknown objects in {scope}, refusing removal")
@@ -915,7 +623,7 @@ def cleanup(args, client):
             path, folder = parent_path, group.parent
             pages, siblings = listing(path)
             if group.name not in siblings:
-                raise ValueError(f"Changed parent at {path}. Run targeted refresh-gui")
+                raise ValueError(f"Changed parent at {path}")
             page = prepare_parent(work, pages, siblings, navigation(path, pages))
         for name in candidates:
             if name in children:
@@ -934,15 +642,6 @@ def cleanup(args, client):
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
-    for name, help_text in (("index", "Preview navigation without writing to S3"),
-                            ("refresh-gui", "Explicitly refresh GUI across the selected archive")):
-        index = commands.add_parser(name, help=help_text)
-        index.add_argument("--s3-uri", required=True)
-        index.add_argument("--path", default=os.environ.get("ALLURE_INDEX_PATH"))
-        index.add_argument("--recursive", choices=("true", "false"), default=os.environ.get("ALLURE_INDEX_RECURSIVE"))
-        index.add_argument("--public-url", required=True)
-        index.add_argument("--output-dir", required=True)
-        index.add_argument("--public-title", default=os.environ.get("ALLURE_HISTORY_PUBLIC_TITLE", "allure-history"))
     clean = commands.add_parser("cleanup", help="List cleanup candidates in one S3 namespace")
     clean.add_argument("--s3-uri", required=True)
     clean.add_argument("--path", required=True)
@@ -967,15 +666,10 @@ def main(argv: list[str] | None = None) -> int:
             publish_job(args)
             return 0
         client = boto3.client("s3")
-        if args.command == "cleanup":
-            try:
-                cleanup(args, client)
-            except (OSError, ValueError, RuntimeError, BotoCoreError, ClientError) as error:
-                raise RuntimeError(f"{args.path}: {error}") from error
-        else:
-            navigation = prepare(args, client)
-            if args.command == "refresh-gui":
-                publish_navigation(navigation, client)
+        try:
+            cleanup(args, client)
+        except (OSError, ValueError, RuntimeError, BotoCoreError, ClientError) as error:
+            raise RuntimeError(f"{args.path}: {error}") from error
         return 0
     except subprocess.CalledProcessError as error:
         print(f"{error.cmd[0]} exited with status {error.returncode}", file=sys.stderr)

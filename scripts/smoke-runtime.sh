@@ -16,7 +16,8 @@ docker run --rm --entrypoint sh "$image" -ec '
   allure-history-gitlab --help >/dev/null
   allure-history-s3 --help >/dev/null
   python3 -c "import boto3"
-  allure-history-s3-refresh-gui --help >/dev/null
+  allure-history-s3 publish-job --help >/dev/null
+  allure-history-s3 cleanup --help >/dev/null
 '
 
 docker run --rm --user "$(id -u):$(id -g)" \

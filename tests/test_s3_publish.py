@@ -165,7 +165,7 @@ def test_s3_job_restores_builds_publishes_and_comments_without_git(publication, 
                              "/" + gui.NAVIGATION_METADATA_FILENAME)) for key in client.reads)
     recursive = {prefix for prefix, delimiter in client.listings if delimiter is None}
     assert recursive == {f"{ROOT}/{name}/" for name in ("history", "job_3")}
-    assert "archive/" + s3.LOCK_NAME not in client.objects
+    assert GROUP_LOCK not in client.objects and PARENT_LOCK not in client.objects
     assert comments == ["https://reports.test/base/dev/project/browser%20name/job_3/"]
     if provider == "github":
         assert "report-url=" + comments[0] in Path("outputs").read_text()
@@ -222,7 +222,7 @@ def test_asset_upload_failure_keeps_old_history_and_reports_and_does_not_publish
     for key, item in before.items():
         assert client.objects[key] == item
     assert f"{ROOT}/job_3/index.html" not in client.objects
-    assert "archive/" + s3.LOCK_NAME not in client.objects
+    assert GROUP_LOCK not in client.objects and PARENT_LOCK not in client.objects
     assert not comments
 
 
@@ -246,16 +246,6 @@ def test_failed_first_upload_lists_written_keys_instead_of_checking_each_file(pu
 
     assert client.listings.count((prefix, None)) == 2  # initial inventory and failure cleanup
     assert not any(c.kwargs["Key"].startswith(prefix) for c in head.call_args_list)
-    assert client.objects == before
-
-
-def test_busy_prefix_refuses_publication(publication, monkeypatch):
-    monkeypatch.setenv("ALLURE_HISTORY_LOCK_TIMEOUT", "0")
-    args, client, _, _ = publication
-    client.add("archive/" + s3.LOCK_NAME, b"another publisher")
-    before = deepcopy(client.objects)
-    with pytest.raises(TimeoutError):
-        s3.publish_job(args, client)
     assert client.objects == before
 
 
@@ -611,10 +601,10 @@ def test_registration_tolerates_sibling_replacing_its_latest_report(publication,
     assert client.objects[ROOT + "/latest/index.html"]["body"] == b"../job_5/"
 
 
-def test_navigation_lock_blocks_report_before_history_and_releases_marker(publication, monkeypatch):
+def test_busy_namespace_blocks_publication_before_history(publication, monkeypatch):
     args, client, restored, _ = publication
     monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
-    with s3.navigation_lock(client, "reports", "archive/"):
+    with s3.publish_lock(client, "reports", GROUP_LOCK):
         before = deepcopy(client.objects)
         with pytest.raises(TimeoutError):
             s3.publish_job(args, client)
@@ -1039,40 +1029,26 @@ def test_warm_index_keeps_legacy_reports_outside_job_retention(publication, monk
     assert f"{ROOT}/job_3/index.html" in client.objects
 
 
-def test_refresh_repairs_partially_restored_job_before_retention(publication, monkeypatch):
-    args, client, _, _ = publication
-    monkeypatch.setenv("REPORTS_TO_KEEP", "3")
-    s3.publish_job(args, client)
-    del client.objects[f"{ROOT}/job_3/index.html"]
-    preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                            public_title="refresh", output_dir="refresh"), client)
-    s3.publish_navigation(preview, client)
-
-    args.public_dir = "second/public"
-    monkeypatch.setenv("GITHUB_RUN_ID", "4")
-    s3.publish_job(args, client)
-    rows = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]
-    assert set(rows) == {"job_1", "job_2", "job_4"}
-    assert f"{ROOT}/job_1/index.html" in client.objects
+def replace_index_statistic(client, key, passed):
+    record = embedded(client.objects[key]["body"])
+    record["reports"]["job_1"]["statistic"] = {"passed": passed, "total": passed}
+    client.add(key, gui.NAVIGATION_TAG.encode() + gui.encode_navigation(record).encode() + b"</script>")
 
 
-def test_refresh_between_group_listing_and_json_read_keeps_publication_valid(publication, monkeypatch):
+def test_index_change_between_listing_and_read_keeps_publication_valid(publication, monkeypatch):
     args, client, _, _ = publication
     monkeypatch.setenv("REPORTS_TO_KEEP", "4")
     s3.publish_job(args, client)
-    client.add(f"{ROOT}/job_1/widgets/summary.json", b'{"statistic":{"passed":17}}')
-    preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                            public_title="refresh", output_dir="refresh"), client)
     get = client.get_object
 
-    def refresh_before_read(**kwargs):
+    def replace_before_read(**kwargs):
         if kwargs["Key"] == f"{ROOT}/index.html":
             monkeypatch.setattr(client, "get_object", get)
             # Simulate an existing, older writer without namespace locking.
-            client.add(f"{ROOT}/index.html", (preview.public / GROUP / "index.html").read_bytes())
+            replace_index_statistic(client, kwargs["Key"], 17)
         return get(**kwargs)
 
-    monkeypatch.setattr(client, "get_object", refresh_before_read)
+    monkeypatch.setattr(client, "get_object", replace_before_read)
     args.public_dir = "second/public"
     monkeypatch.setenv("GITHUB_RUN_ID", "4")
     s3.publish_job(args, client)
@@ -1103,7 +1079,7 @@ def test_locked_publish_does_not_overwrite_a_conflicting_index(publication, monk
 
 
 @pytest.mark.parametrize("after_write", [False, True])
-def test_incomplete_index_uses_refreshed_rows_and_rolls_back_to_fresh_json(publication, monkeypatch, after_write):
+def test_incomplete_index_reuses_and_restores_concurrently_updated_rows(publication, monkeypatch, after_write):
     args, client, _, _ = publication
     monkeypatch.setenv("REPORTS_TO_KEEP", "4")
     s3.publish_job(args, client)
@@ -1112,26 +1088,23 @@ def test_incomplete_index_uses_refreshed_rows_and_rolls_back_to_fresh_json(publi
     client.add(f"{ROOT}/job_5/index.html", b"legacy")
     old = client.objects[cache]
     build = github_adapter.build_report
-    refreshed = {}
+    updated = {}
 
-    def refresh_during_generation(**kwargs):
+    def replace_during_generation(**kwargs):
         build(**kwargs)
-        client.add(f"{ROOT}/job_1/widgets/summary.json", b'{"statistic":{"passed":23}}')
-        preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                                public_title="refresh", output_dir="refresh"), client)
-        client.add(cache, (preview.public / GROUP / "index.html").read_bytes())
-        refreshed.update(client.objects[cache])
+        replace_index_statistic(client, cache, 23)
+        updated.update(client.objects[cache])
         client.fail_key = cache
         client.fail_after_write = after_write
 
-    monkeypatch.setattr(github_adapter, "build_report", refresh_during_generation)
+    monkeypatch.setattr(github_adapter, "build_report", replace_during_generation)
     monkeypatch.setenv("GITHUB_RUN_ID", "4")
     args.public_dir = "second/public"
     error = "lost upload response" if after_write else "interrupted upload"
     with pytest.raises(RuntimeError, match=error):
         s3.publish_job(args, client)
     assert b"23 passed" in (Path(args.public_dir) / GROUP / "index.html").read_bytes()
-    assert client.objects[cache] == refreshed != old
+    assert client.objects[cache] == updated != old
 
 
 @pytest.mark.parametrize("damage", ["legacy", "missing", "invalid", "row", "counts", "new-job"])
@@ -1199,7 +1172,7 @@ def test_s3_cached_retry_replaces_only_the_retried_row(publication, monkeypatch)
 def test_existing_namespace_never_visits_parents_or_siblings(publication, monkeypatch, run_id):
     args, client, restored, _ = publication
     s3.publish_job(args, client)
-    # Even broken navigation above the namespace is an explicit refresh concern.
+    # Publication in an existing namespace leaves even damaged parent pages alone.
     del client.objects["archive/dev/index.html"]
     client.add("archive/index.html", b"custom page")
     before = deepcopy(client.objects)
@@ -1220,7 +1193,7 @@ def test_existing_namespace_never_visits_parents_or_siblings(publication, monkey
     s3.publish_job(args, client)
 
     assert restored == ["previous trend", "new trend"]
-    assert all(key.startswith(ROOT + "/") or key == "archive/" + s3.LOCK_NAME for key in client.reads + heads)
+    assert all(key.startswith(ROOT + "/") for key in client.reads + heads)
     assert not any(key.startswith(f"{ROOT}/job_{run_id}/") for key in heads)
     assert sorted(client.listings) == sorted([
         (ROOT + "/", "/"), (f"{ROOT}/history/", None), (f"{ROOT}/job_{run_id}/", None),
@@ -1548,40 +1521,31 @@ def test_stale_navigation_cache_does_not_authorize_an_index_edit(publication, mo
 
 
 @pytest.mark.parametrize("replace_on_read", [False, True])
-def test_refresh_of_same_latest_report_updates_index_version(publication, monkeypatch, replace_on_read):
+def test_concurrent_root_index_change_preserves_registration(publication, monkeypatch, replace_on_read):
     args, client, _, _ = publication
 
-    def refresh(title):
-        preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                                public_title=title, output_dir=title), client)
-        s3.publish_navigation(preview, client)
-        return embedded(client.objects["archive/index.html"]["body"])
-
-    before = refresh("first")
-    first = client.objects["archive/index.html"]
-    after = refresh("second")
-    assert before["latest"] == after["latest"]
-    assert first != client.objects["archive/index.html"]
-
-    # A concurrent publisher may see the new metadata just before the HTML.
-    second = client.objects["archive/index.html"]
-    client.objects["archive/index.html"] = first
+    root = Path("root")
+    root.mkdir()
+    client.add("archive/index.html", gui.index_folder(root).read_bytes())
+    original = client.objects["archive/index.html"]["body"]
+    replacement = original.replace(b"</title>", b" changed</title>")
+    assert replacement != original and embedded(replacement) == embedded(original)
     build = github_adapter.build_report
     get = client.get_object
 
-    def finish_refresh(**kwargs):
+    def change_index(**kwargs):
         build(**kwargs)
         if replace_on_read:
             client.add("archive/index.html", b"short interim page")
         else:
-            client.objects["archive/index.html"] = second
+            client.add("archive/index.html", replacement)
 
     def read(**kwargs):
         if replace_on_read and kwargs["Key"] == "archive/index.html":
-            client.objects["archive/index.html"] = second
+            client.add("archive/index.html", replacement)
         return get(**kwargs)
 
-    monkeypatch.setattr(github_adapter, "build_report", finish_refresh)
+    monkeypatch.setattr(github_adapter, "build_report", change_index)
     monkeypatch.setattr(client, "get_object", read)
     s3.publish_job(args, client)
     assert f"{ROOT}/job_3/index.html" in client.objects
@@ -1629,34 +1593,6 @@ def test_folder_markers_are_not_downloaded_or_pruned_from_retained_reports(publi
     assert not any(key.endswith("/") for key in client.reads)
     assert f"{ROOT}/job_1/data/" in client.objects
     assert "archive/other/" in client.objects
-
-
-@pytest.mark.parametrize("command", ["index", "refresh-gui"])
-def test_gui_commands_write_only_html_and_only_refresh_publishes(publication, monkeypatch, command):
-    args, client, _, _ = publication
-    before = deepcopy(client.objects)
-    import boto3
-    monkeypatch.setattr(boto3, "client", lambda service: client)
-
-    output = Path("gui-refresh")
-    assert s3.main([command, "--s3-uri", args.s3_uri, "--public-url", args.public_url,
-                    "--output-dir", str(output)]) == 0
-    assert list(output.iterdir()) == [output / "public"]
-    assert {path.name for path in output.rglob("*") if path.is_file()} == {"index.html"}
-    root = (output / "public/index.html").read_bytes()
-    if command == "index":
-        assert not client.writes
-        assert client.objects == before
-        return
-
-    assert client.objects["archive/index.html"]["body"] == root
-
-    assert client.objects["archive/other/main/index.html"]["body"] != b"old neighbour group GUI"
-    assert embedded(client.objects["archive/other/index.html"]["body"])["latest"] is None
-    assert not any(key.endswith(gui.NAVIGATION_METADATA_FILENAME) for key in client.objects)
-    for key, item in before.items():
-        if "/job_" in key or "/history/" in key:
-            assert client.objects[key] == item
 
 
 def test_incomplete_upload_is_hidden_from_navigation_and_retention(publication):
@@ -1967,7 +1903,7 @@ def test_concurrent_publications_use_fresh_history_and_shared_indexes(publicatio
         second.result()
 
     root = "archive/parallel/"
-    assert not any(key.endswith(s3.LOCK_NAME) or key.startswith("archive/" + s3.LOCK_DIR + "/") for key in client.objects)
+    assert not any(key.startswith("archive/" + s3.LOCK_DIR + "/") for key in client.objects)
     assert b'href="one/"' in client.objects[root + "index.html"]["body"]
     if same_group:
         assert client.objects[root + "one/history/history.json"]["body"] == b"12"
@@ -2065,29 +2001,16 @@ def test_failed_s3_commit_never_exports_a_report(publication):
     assert not gitlab_adapter.DOTENV_FILE.exists()
 
 
-def test_refresh_after_publish_preserves_all_jobs_and_the_latest_by_time(publication, monkeypatch):
+def test_late_publication_keeps_the_newest_report_as_latest(publication):
     args, client, _, _ = publication
     client.add(f"{ROOT}/job_2/.modified_at", b"2099-01-01T00:00:00Z")
-    original = client.delete_object
-    refreshed = []
-
-    def unlock(**kwargs):
-        result = original(**kwargs)
-        if kwargs["Key"] == GROUP_LOCK and not refreshed:
-            assert f"{ROOT}/job_2/index.html" in client.objects
-            assert f"{ROOT}/job_2/data/log.txt" in client.objects
-            refreshed.append(True)
-            preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                                    public_title=args.public_title, output_dir="refresh"), client)
-            s3.publish_navigation(preview, client)
-        return result
-
-    monkeypatch.setattr(client, "delete_object", unlock)
     s3.publish_job(args, client)
-    assert refreshed
-    assert b"job_2/" in client.objects[f"{ROOT}/index.html"]["body"]
+    record = embedded(client.objects[f"{ROOT}/index.html"]["body"])
+    assert set(record["reports"]) == {"job_1", "job_2", "job_3"}
+    assert record["latest"]["path"] == "job_2"
     assert b"job_2/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
     assert f"{ROOT}/job_2/index.html" in client.objects
+    assert f"{ROOT}/job_2/data/log.txt" in client.objects
 
 
 @pytest.mark.parametrize("after_delete", [False, True])
@@ -2149,32 +2072,30 @@ def test_publisher_does_not_issue_deletes_for_old_reports(publication):
                    for operation, key in client.writes if operation == "delete")
 
 
-def test_refresh_during_retry_cannot_observe_uncommitted_report_dates(publication, monkeypatch):
+def test_retry_defers_metadata_until_registration_and_restores_sibling_navigation(publication, monkeypatch):
     args, client, _, _ = publication
     monkeypatch.setenv("REPORTS_TO_KEEP", "2")
     for number in (1, 2, 3, 4):
         client.add(f"{ROOT}/job_{number}/index.html", b"report")
         client.add(f"{ROOT}/job_{number}/.modified_at", f"200{number}-01-01T00:00:00Z".encode())
     put = client.put_object
-    refreshed = False
 
     def before_commit(**kwargs):
-        nonlocal refreshed
-        if kwargs["Key"] == PARENT_LOCK and not refreshed:
-            refreshed = True
+        if kwargs["Key"] == PARENT_LOCK:
             assert client.objects[f"{ROOT}/job_3/.modified_at"]["body"].startswith(b"2003")
-            preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                                    public_title=args.public_title, output_dir="refresh"), client)
-            # An older writer can still submit a preview while this group is locked.
+            # A sibling registered the group while the retry was generating the report.
+            rows = {f"job_{i}": {"modified_at": f"200{i}-01-01T00:00:00Z", "statistic": None, "duration": None}
+                    for i in (1, 2, 3, 4)}
+            folder = Path("sibling") / GROUP
+            gui.index_folder(folder, root=Path("sibling"), cached_reports=rows)
             for page in ("index.html", "latest/index.html"):
-                client.add(f"{ROOT}/{page}", (preview.public / GROUP / page).read_bytes())
+                client.add(f"{ROOT}/{page}", (folder / page).read_bytes())
             client.fail_key = "archive/index.html"
         return put(**kwargs)
 
     monkeypatch.setattr(client, "put_object", before_commit)
     with pytest.raises(RuntimeError, match="interrupted upload"):
         s3.publish_job(args, client)
-    assert refreshed
     assert not client.objects[f"{ROOT}/job_3/.modified_at"]["body"].startswith(b"2003")
     assert b"job_4/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
     metadata = client.objects[f"{ROOT}/index.html"]["body"]
@@ -2299,9 +2220,10 @@ def test_s3_keeps_thirty_reports_and_accepts_a_late_job(publication, monkeypatch
 ])
 @pytest.mark.parametrize("lost", ["index.html", ".modified_at"])
 @pytest.mark.parametrize("provider", ["gitlab", "github"])
-def test_dated_retry_after_refresh_keeps_identity_and_url(publication, monkeypatch, fmt, sha, suffix, lost, provider):
+def test_dated_retry_recovers_identity_and_url_after_metadata_loss(publication, monkeypatch, fmt, sha, suffix, lost, provider):
     args, client, _, _ = publication
     args.provider = provider
+    monkeypatch.setenv("ALLURE_UPSTREAM_CREATED_AT", "2026-03-10T09:10:00Z")
     monkeypatch.setenv("ALLURE_HISTORY_JOB_ID", "901")
     monkeypatch.setenv("ALLURE_REPORT_NAME_FORMAT", fmt)
     monkeypatch.setenv("ALLURE_UPSTREAM_SHA", sha)
@@ -2315,18 +2237,15 @@ def test_dated_retry_after_refresh_keeps_identity_and_url(publication, monkeypat
     assert result["report_url"] in outputs.read_text()
     original = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"][name]
     del client.objects[f"{ROOT}/index.html" if lost == "index.html" else f"{ROOT}/{name}/.modified_at"]
-    preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                            public_title="refresh", output_dir="refresh"), client)
-    s3.publish_navigation(preview, client)
-    row = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"][name]
-    assert row["report_id"] == "901"
-    assert row["modified_at"] == original["modified_at"]
     monkeypatch.setenv("CI_JOB_ID", "99")
     monkeypatch.setenv("ALLURE_UPSTREAM_SHA", "ffff")
     args.public_dir = "retry"
     s3.publish_job(args, client)
     assert json.loads(gitlab_adapter.OUTPUT_FILE.read_text())["report_url"] == result["report_url"]
-    assert len(embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]) == 3
+    rows = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"]
+    assert len(rows) == 3
+    assert rows[name]["report_id"] == "901"
+    assert rows[name]["modified_at"] == original["modified_at"]
 
 
 def test_new_dated_report_does_not_replace_partial_upload(publication, monkeypatch):
@@ -2363,7 +2282,7 @@ def test_existing_namespace_never_touches_ancestors_or_parent_lock(publication, 
     monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
     args.public_dir = "next"
     s3.publish_job(args, client)
-    assert all(key.startswith(ROOT + "/") or key == "archive/" + s3.LOCK_NAME for key in heads + client.reads)
+    assert all(key.startswith(ROOT + "/") for key in heads + client.reads)
     assert all(key.startswith(ROOT + "/") for key, _ in client.listings)
     assert all(key.startswith(ROOT + "/") or key == GROUP_LOCK for _, key in client.writes)
     assert b"job_77/" in client.objects[f"{ROOT}/index.html"]["body"]
@@ -2413,7 +2332,7 @@ def test_sidecar_delete_failure_never_unpublishes_a_linked_report(publication, m
     assert b"job_3/" in client.objects[f"{ROOT}/latest/index.html"]["body"]
     assert client.objects[f"{ROOT}/job_3/index.html"]["body"] == b"<html>new report</html>"
     assert client.objects[f"{ROOT}/history/history.json"]["body"] == b'"new trend"'
-    assert not any(key.endswith(s3.LOCK_NAME) or key.startswith("archive/" + s3.LOCK_DIR + "/") for key in client.objects)
+    assert not any(key.startswith("archive/" + s3.LOCK_DIR + "/") for key in client.objects)
 
 
 def test_uncoordinated_dated_run_during_generation_cannot_be_overwritten(publication, monkeypatch):

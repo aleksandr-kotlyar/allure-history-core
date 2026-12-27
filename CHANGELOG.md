@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Removed
+
+- Removed the standalone S3 `index` and `refresh-gui` commands and the
+  `allure-history-s3-refresh-gui` wrapper. Remove standalone navigation jobs
+  before upgrading. The publisher and cleanup update navigation under the
+  namespace and parent locks. Local `allure-history index` remains available.
+
 ## 2026.14.0
 
 S3 publishers can now run in parallel across namespaces. Jobs updating

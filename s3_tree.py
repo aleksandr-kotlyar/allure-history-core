@@ -15,7 +15,6 @@ import generate_index as gui
 from generate_index import read_inline
 
 
-LOCK_NAME = ".allure-history-index.lock"
 LOCK_DIR = ".allure-history-locks"
 GROUP_LOCKS = LOCK_DIR + "/groups/"
 MAX_SUMMARY_BYTES = 2_000_000
@@ -44,7 +43,7 @@ def relative_key(key: str) -> str:
     return key
 
 
-def inventory(client, bucket: str, prefix: str, *, include_markers: bool = False, root=False) -> dict:
+def inventory(client, bucket: str, prefix: str, *, include_markers: bool = False) -> dict:
     objects = {}
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
         for item in page.get("Contents", []):
@@ -54,7 +53,7 @@ def inventory(client, bucket: str, prefix: str, *, include_markers: bool = False
                     if key:
                         relative_key(key.removesuffix("/"))
                     objects[key] = item
-            elif not root or (key != LOCK_NAME and not key.startswith(LOCK_DIR + "/")):
+            else:
                 objects[relative_key(key)] = item
     return objects
 
@@ -68,7 +67,7 @@ def directory_listing(client, bucket: str, prefix: str, *, raw=False, root=False
             key = item["Key"][len(prefix):]
             if raw and not key:
                 files[key] = item
-            elif key and not key.endswith("/") and not (root and key == LOCK_NAME):
+            elif key and not key.endswith("/"):
                 files[relative_key(key)] = item
         for item in page.get("CommonPrefixes", []):
             key = relative_key(item["Prefix"][len(prefix):].removesuffix("/"))

@@ -40,7 +40,7 @@ def test_select_expired_returns_only_old_valid_entries():
 ])
 def test_select_expired_mismatch_raises(data, folders):
     from s3_cleanup import select_expired
-    with pytest.raises(ValueError, match="refresh-gui"):
+    with pytest.raises(ValueError, match="inconsistent namespace"):
         select_expired(data, folders, CUTOFF)
 
 
@@ -210,7 +210,7 @@ def test_last_report_cleanup_keeps_sibling_without_dangling_redirect(tmp_path):
     assert all(client.objects[k] == v for k, v in before.items() if not k.startswith(project))
 
 
-@pytest.mark.parametrize("extra", [".unknown", "partial/x", "latest/user.txt", ".allure-history-index.lock", ""])
+@pytest.mark.parametrize("extra", [".unknown", "partial/x", "latest/user.txt", ".other.lock", ""])
 def test_parent_keeps_hidden_or_incomplete_siblings(tmp_path, extra):
     client = seed(tmp_path)
     base = "archive/dev/app/"
@@ -288,18 +288,21 @@ def test_cleanup_stops_on_list_error(tmp_path, monkeypatch):
     assert client.objects == before
 
 
-@pytest.mark.parametrize("path", ["", "/", "../app", "dev/*", "dev/job_1", "dev/latest"])
+@pytest.mark.parametrize("path", [
+    "", "/", "  ", "../app", "/dev", "dev/*", "dev/job_1", "dev/latest", "dev/../bad",
+    "dev//a", "dev/evil\\x", "dev/2026-10-26_09-00-00", s3.LOCK_DIR, s3.LOCK_DIR + "/groups",
+])
 def test_exact_namespace_required(tmp_path, path):
     client = MemoryS3()
     with pytest.raises(ValueError):
         clean(client, path=path)
-    assert not client.writes and not client.listings
+    assert not client.writes and not client.listings and not client.reads
 
 
 def test_cleanup_respects_active_publisher(tmp_path, monkeypatch):
     client = seed(tmp_path)
     monkeypatch.setenv("ALLURE_HISTORY_S3_LOCK_TIMEOUT", "0")
-    with s3.publish_lock(client, "reports", "archive/", group=Path(GROUP)):
+    with s3.publish_lock(client, "reports", s3.group_lock_key("archive/", Path(GROUP))):
         before = deepcopy(client.objects)
         with pytest.raises(TimeoutError):
             clean(client)
@@ -323,7 +326,7 @@ def test_cleanup_does_not_remove_parent_with_foreign_index(tmp_path):
     client = seed(tmp_path)
     client.add("archive/dev/app/index.html", b"private data")
     before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="refresh-gui"):
+    with pytest.raises(ValueError, match="Invalid navigation index"):
         clean(client)
     assert before == client.objects
     assert client.objects["archive/dev/app/index.html"]["body"] == b"private data"
@@ -389,7 +392,7 @@ def test_missing_retained_prefix_still_stops_cleanup(tmp_path):
     client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
     client.objects = {k: v for k, v in client.objects.items() if not k.startswith(ROOT + "job_2/")}
     before = deepcopy(client.objects)
-    with pytest.raises(ValueError, match="refresh-gui"):
+    with pytest.raises(ValueError, match="inconsistent namespace"):
         clean(client)
     assert client.objects == before
 
@@ -462,7 +465,7 @@ def test_new_sibling_can_register_after_concurrent_last_report_cleanup(tmp_path,
     assert b"dev/" in client.objects["archive/index.html"]["body"]
 
 
-def test_partial_cleanup_preserves_absolute_latest_after_refresh(tmp_path):
+def test_partial_cleanup_preserves_absolute_latest(tmp_path):
     client = seed(tmp_path, (OLD, "2026-03-01T00:00:00Z"))
     key = ROOT + "latest/index.html"
     href = f"https://reports.test/{GROUP}/job_2/"
@@ -524,7 +527,7 @@ def test_bad_date_type_keeps_the_report_and_its_summary(tmp_path, capsys):
     assert ROOT + "job_1/index.html" not in client.objects
 
 
-def test_oversized_namespace_stops_cleanup_without_a_refresh_loop(tmp_path, monkeypatch):
+def test_oversized_namespace_stops_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "MAX_NAVIGATION_BYTES", 500)
     client = seed(tmp_path, [OLD] * 10)
     before = deepcopy(client.objects)

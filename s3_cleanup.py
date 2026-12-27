@@ -13,7 +13,7 @@ from generate_index import parse_modified_at, report_datetime
 from report_paths import path_segment
 
 
-INDEX_ERROR = "Unexpected or inconsistent namespace. Run targeted refresh-gui"
+INDEX_ERROR = "Unexpected or inconsistent namespace"
 
 
 def check_reports(record, folders=None):
@@ -57,26 +57,26 @@ def check_navigation(page, legacy=None):
     raw = read_inline(BytesIO(page))
     record = json.loads(raw) if raw is not None else legacy
     if raw is None and (not isinstance(record, dict) or record.get("index_sha256") != sha256(page).hexdigest()):
-        raise ValueError("Invalid navigation index. Run targeted refresh-gui")
+        raise ValueError("Invalid navigation index")
     return validate_navigation(record)
 
 
 def validate_navigation(record):
     check_reports(record)
     if "latest" not in record or not isinstance(record.get("modified_at", ""), str):
-        raise ValueError("Invalid navigation index. Run targeted refresh-gui")
+        raise ValueError("Invalid navigation index")
     links = record.get("links", {})
     if not isinstance(links, dict) or any(role not in ("namespace", "project") for role in links.values()):
-        raise ValueError("Invalid navigation links. Run targeted refresh-gui")
+        raise ValueError("Invalid navigation links")
     if record.get("reports_truncated"):
         raise ValueError("Report index exceeds the metadata size limit. Split the archive before cleanup")
     latest = record["latest"]
     if latest is not None and (not isinstance(latest, dict) or not isinstance(latest.get("path"), str)
                                or latest["path"] not in record["reports"]):
-        raise ValueError("Invalid latest link. Run targeted refresh-gui")
+        raise ValueError("Invalid latest link")
     for row in record["reports"].values():
         if not valid_summary(row):
-            raise ValueError("Invalid report metadata. Run targeted refresh-gui")
+            raise ValueError("Invalid report metadata")
     return record
 
 
