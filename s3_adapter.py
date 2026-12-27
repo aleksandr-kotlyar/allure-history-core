@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
@@ -40,7 +41,7 @@ def navigation_headers(key: str) -> dict:
     return HTML_HEADERS
 
 
-def legacy_navigation(client, bucket, key, item):
+def legacy_navigation(client, bucket, key, item) -> dict | None:
     """Only retire sidecars matching Core's published headers and schema."""
     if item["Size"] > MAX_NAVIGATION_BYTES:
         return None
@@ -71,7 +72,7 @@ def legacy_navigation(client, bucket, key, item):
     if latest is not None and (not isinstance(latest, dict) or latest.keys() != {"path", "modified_at"}
                                or not all(isinstance(value, str) for value in latest.values())):
         return None
-    return data, response
+    return record
 
 
 def verify_index(client, bucket, key, page):
@@ -142,7 +143,7 @@ def materialize(client, bucket: str, prefix: str, objects: dict, source: Path) -
                     continue
                 data, response = read_object(client, bucket, prefix + metadata_key)
                 if response["ETag"] != item["ETag"]:
-                    raise RuntimeError("Report metadata changed while preparing; create a new plan")
+                    raise RuntimeError("Report metadata changed during refresh")
                 destination = source / metadata_key
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(data)
@@ -173,12 +174,6 @@ def materialize(client, bucket: str, prefix: str, objects: dict, source: Path) -
     return reports
 
 
-def save_plan(path: Path, plan: dict) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
-
-
 def index_scope(target, recursive):
     if target is None and recursive is None:
         return "", True  # Existing unscoped CLI.
@@ -193,7 +188,7 @@ def index_scope(target, recursive):
 
 
 def scan_index(client, bucket, prefix, scope, recursive):
-    """Scope both discovery and the subsequent conditional apply/rollback."""
+    """Use the same scope for discovery and conditional publication."""
     base = prefix + scope
     if gui.report_name(Path(prefix)):
         raise ValueError("--s3-uri must select a navigation root, not an Allure report")
@@ -208,7 +203,7 @@ def scan_index(client, bucket, prefix, scope, recursive):
     items = {scope + k: v for k, v in files.items()}
     for name in folders:
         path = scope + name + "/"
-        # Include the directory name in the fingerprint without entering a sibling.
+        # Detect directory changes without entering a sibling.
         items[path] = {"ETag": ""}
         if name == "latest":
             page = head_if_present(client, bucket, prefix + path + "index.html")
@@ -222,8 +217,7 @@ def scan_index(client, bucket, prefix, scope, recursive):
     return items
 
 
-def render_navigation(args, client, bucket, prefix, output, scope, recursive, objects):
-    source = output / "source"
+def render_navigation(args, client, bucket, prefix, source, output, scope, recursive, objects):
     target = source / scope
     relative = {k[len(scope):]: v for k, v in objects.items() if not k.endswith("/")}
     reports = materialize(client, bucket, prefix + scope, relative, target)
@@ -248,8 +242,7 @@ def render_navigation(args, client, bucket, prefix, output, scope, recursive, ob
                 raise RuntimeError("Index changed during refresh")
             previous_pages[key] = data, meta
             (folder / gui.INDEX_FILENAME).write_bytes(data)
-        # The previous navigation page is also the rollback copy. Consult its
-        # row before falling back to the snapshot entry point's upload time.
+        # Consult the previous index before falling back to the report upload time.
         for report in missing_dates.get(folder, ()):
             if not gui.read_modified_at(report):
                 entry = (report.relative_to(source) / gui.INDEX_FILENAME).as_posix()
@@ -286,12 +279,26 @@ def render_navigation(args, client, bucket, prefix, output, scope, recursive, ob
     return [scope + name for name in reports], previous_pages
 
 
-def prepare(args, client) -> Path:
+@dataclass
+class Navigation:
+    bucket: str
+    prefix: str
+    scope: str
+    recursive: bool
+    public: Path
+    reports: list[str]
+    children: list[str]
+    versions: dict[str, str]
+    pages: list[str]
+    deletions: list[str]
+
+
+def prepare(args, client) -> Navigation:
     bucket, prefix = storage_location(args.s3_uri)
     http_base_url(args.public_url)
     output = Path(args.output_dir).resolve()
     if output.exists() and any(output.iterdir()):
-        raise ValueError("--output-dir must be empty; use a new directory for each plan")
+        raise ValueError("--output-dir must be empty")
     output.mkdir(parents=True, exist_ok=True)
     scope, recursive = index_scope(getattr(args, "path", None), getattr(args, "recursive", None))
     objects = scan_index(client, bucket, prefix, scope, recursive)
@@ -303,175 +310,45 @@ def prepare(args, client) -> Path:
         if intro is None:
             os.environ[gui.SHOW_INTRO_ENV] = "false"
         gui.PUBLIC_TITLE = args.public_title
-        reports, previous_pages = render_navigation(args, client, bucket, prefix, output, scope, recursive, objects)
+        with TemporaryDirectory() as source:
+            reports, previous_pages = render_navigation(
+                args, client, bucket, prefix, Path(source), output, scope, recursive, objects)
     finally:
         gui.PUBLIC_TITLE = previous_title
         if intro is None:
             os.environ.pop(gui.SHOW_INTRO_ENV, None)
 
-    navigation = sorted(path.relative_to(output / "public").as_posix()
-                        for path in (output / "public").rglob("*") if path.is_file())
-
-    def backup(key, body, response):
-        destination = output / "backup" / key
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(body)
-        headers = {name: response[name] for name in BACKUP_HEADERS if name in response}
-        return {"etag": response["ETag"], "sha256": sha256(body).hexdigest(), "headers": headers}
-
-    operations, deletions = [], []
-    for key in navigation:
-        data = (output / "public" / key).read_bytes()
-        previous = None
+    public = output / "public"
+    pages, deletions = [], []
+    report_paths = set(reports)
+    for path in sorted(p for p in public.rglob(gui.INDEX_FILENAME) if p.is_file()):
+        key = relative_key(path.relative_to(public).as_posix())
+        folder = PurePosixPath(key).parent
+        if (not key.startswith(scope) or not path.resolve().is_relative_to(public)
+                or (not recursive and key[len(scope):] not in {gui.INDEX_FILENAME, "latest/index.html"})
+                or any(p.name in {"history", ".history"} or p.as_posix() in report_paths
+                       for p in PurePosixPath(key).parents)):
+            raise ValueError(f"Outside the requested navigation scope: {key}")
         if key in objects:
             body, response = previous_pages.get(key) or read_object(client, bucket, prefix + key)
             if response["ETag"] != objects[key]["ETag"]:
-                raise RuntimeError("Navigation changed while preparing; create a new plan")
-            if body == data and all(response.get(k) == v for k, v in navigation_headers(key).items()):
+                raise RuntimeError("Navigation changed during refresh")
+            if body == path.read_bytes() and all(response.get(k) == v for k, v in HTML_HEADERS.items()):
                 continue
-            previous = backup(key, body, response)
-        operations.append({"key": key, "action": "replace" if previous else "create",
-                           "sha256": sha256(data).hexdigest(), "previous": previous})
-        folder = PurePosixPath(key).parent
+        pages.append(key)
         legacy = str(folder / gui.NAVIGATION_METADATA_FILENAME)
-        if folder.name != gui.LATEST_DIRNAME and legacy in objects:
-            old = legacy_navigation(client, bucket, prefix + legacy, objects[legacy])
-            if old:
-                deletions.append({"key": legacy, "action": "delete", "sha256": None,
-                                  "previous": backup(legacy, *old)})
-    # Older publishers must reject plans with deletions before writing any HTML.
-    plan = {"version": 4 if deletions else 2, "s3_uri": args.s3_uri, "public_url": args.public_url,
-            "reports": reports, "navigation": navigation,
-            "source_fingerprint": fingerprint(objects), "state": "prepared",
-            "operations": operations + deletions}
-    if getattr(args, "path", None) is not None:
-        plan.update(path=args.path, recursive="true" if recursive else "false")
-        if not recursive and not reports:
-            plan["children"] = sorted(name.rstrip("/") for name in objects
-                                      if name.endswith("/") and Path(name).name not in gui.HIDDEN_INDEX_ENTRIES
-                                      and not gui.report_name(Path(name)))
-    path = output / "plan.json"
-    save_plan(path, plan)
-    print(f"Prepared {len(plan['operations'])} navigation change(s): {path}")
-    return path
+        if (folder.name != gui.LATEST_DIRNAME and legacy in objects
+                and legacy_navigation(client, bucket, prefix + legacy, objects[legacy])):
+            deletions.append(legacy)
 
-
-def progress_path(path: Path, plan: dict) -> Path:
-    identifier = plan["progress_id"]
-    if (not isinstance(identifier, str) or len(identifier) != 32
-            or any(char not in "0123456789abcdef" for char in identifier)):
-        raise ValueError("Invalid progress identifier")
-    return path.with_suffix(f".{identifier}.jsonl")
-
-
-def replay_progress(path: Path, plan: dict) -> None:
-    operations = plan["operations"]
-    with progress_path(path, plan).open("rb") as stream:
-        for line in stream:
-            # An interrupted append cannot have triggered the next S3 request.
-            if not line.endswith(b"\n"):
-                break
-            index, field, value = json.loads(line)
-            if (type(index) is not int or not 0 <= index < len(operations)
-                    or not ((field in ("attempted", "rolled_back") and value is True)
-                            or (field == "published_etag" and isinstance(value, str) and value))):
-                raise ValueError("Invalid navigation progress record")
-            operations[index][field] = value
-
-
-@contextmanager
-def track_progress(path: Path, plan: dict):
-    previous = progress_path(path, plan) if plan["version"] in (3, 5) else None
-    # Older readers must reject an incomplete checkpoint instead of skipping its journal.
-    plan["version"] = 5 if plan["version"] >= 4 else 3
-    plan["progress_id"] = uuid4().hex
-    journal = progress_path(path, plan)
-    with journal.open("xb") as stream:
-        save_plan(path, plan)
-        if previous is not None:
-            previous.unlink()
-
-        def record(index: int, field: str, value):
-            stream.write((json.dumps([index, field, value]) + "\n").encode())
-            stream.flush()
-            os.fsync(stream.fileno())
-            plan["operations"][index][field] = value
-
-        yield record
-
-    plan["version"] = 4 if plan["version"] == 5 else 2
-    del plan["progress_id"]
-    save_plan(path, plan)
-    journal.unlink()
-
-
-def load_plan(path: Path) -> dict:
-    plan = json.loads(path.read_text(encoding="utf-8"))
-    if plan.get("version") not in (1, 2, 3, 4, 5):
-        raise ValueError("Unsupported plan version")
-    storage_location(plan["s3_uri"])
-    scope, recursive = index_scope(plan.get("path"), plan.get("recursive"))
-    reports = set(plan["reports"])
-    pages = set()
-    for entry in plan["operations"]:
-        key = relative_key(entry["key"])
-        parts = PurePosixPath(key).parts
-        if not key.startswith(scope) or (not recursive and key[len(scope):] not in
-                {gui.INDEX_FILENAME, "latest/index.html", gui.NAVIGATION_METADATA_FILENAME}):
-            raise ValueError(f"Outside the requested index path: {key}")
-        if (parts[-1] not in {"index.html", gui.NAVIGATION_METADATA_FILENAME}
-                or any(p in {"history", ".history"} for p in parts)
-                or any(parent.as_posix() in reports for parent in PurePosixPath(key).parents)):
-            raise ValueError(f"Plan would modify a report or history: {key}")
-        if entry["action"] == "delete":
-            if (plan["version"] < 4 or parts[-1] != gui.NAVIGATION_METADATA_FILENAME
-                    or not entry.get("previous") or PurePosixPath(key).parent not in pages):
-                raise ValueError(f"Invalid legacy navigation deletion: {key}")
-        elif parts[-1] == gui.INDEX_FILENAME and PurePosixPath(key).parent.name != gui.LATEST_DIRNAME:
-            pages.add(PurePosixPath(key).parent)
-        for directory, expected in (("public", entry["sha256"]),
-                                    ("backup", (entry.get("previous") or {}).get("sha256"))):
-            if expected is not None:
-                file = (path.parent / directory / key).resolve()
-                if not file.is_relative_to(path.parent.resolve()) or sha256(file.read_bytes()).hexdigest() != expected:
-                    raise ValueError(f"Plan file changed: {directory}/{key}")
-    if plan["version"] in (3, 5):
-        if plan["state"] not in ("publishing", "rolling-back") or "progress_id" not in plan:
-            raise ValueError("Missing or invalid progress checkpoint")
-        replay_progress(path, plan)
-    return plan
-
-
-def rollback_targets(plan: dict, client, bucket: str, prefix: str, objects: dict) -> dict:
-    targets = {}
-    for entry in plan["operations"]:
-        if not entry.get("attempted") or entry.get("rolled_back"):
-            continue
-        key = entry["key"]
-        previous = entry["previous"]
-        current = objects.get(key)
-        if current is None:
-            if entry["action"] == "delete":
-                targets[key] = "*"
-                continue
-            if previous is None:
-                targets[key] = None
-                continue
-            raise RuntimeError(f"Refusing to restore an externally deleted object: {key}")
-        body, response = read_object(client, bucket, prefix + key)
-        digest = sha256(body).hexdigest()
-        if previous and digest == previous["sha256"] and all(
-                response.get(name) == previous["headers"].get(name) for name in BACKUP_HEADERS):
-            targets[key] = None
-        elif (digest == entry["sha256"]
-              and (not entry.get("published_etag") or response["ETag"] == entry["published_etag"])
-              and all(response.get(name) == navigation_headers(key).get(name)
-                      for name in BACKUP_HEADERS if name != "Metadata")
-              and not response.get("Metadata")):
-            targets[key] = response["ETag"]
-        else:
-            raise RuntimeError(f"Refusing to roll back changed object: {key}")
-    return targets
+    children = []
+    if not recursive and not reports:
+        children = sorted(name.rstrip("/") for name in objects
+                          if name.endswith("/") and Path(name).name not in gui.HIDDEN_INDEX_ENTRIES
+                          and not gui.report_name(Path(name)))
+    versions = {key: item["ETag"] for key, item in objects.items()}
+    print(f"Navigation preview: {public} ({len(pages)} changed pages, {len(deletions)} legacy files to remove)")
+    return Navigation(bucket, prefix, scope, recursive, public, reports, children, versions, pages, deletions)
 
 
 def lock_attempts(bucket: str, key: str):
@@ -533,75 +410,39 @@ def navigation_lock(client, bucket, prefix):
                 return
 
 
-def apply_plan(path: Path, client, *, rollback: bool = False) -> None:
-    plan = load_plan(path)
-    bucket, prefix = storage_location(plan["s3_uri"])
-    if not rollback and plan["version"] == 1:
-        raise ValueError("Version 1 plans cannot verify unchanged indexes; create a new plan")
-    if not rollback and plan["state"] != "prepared":
-        raise ValueError("Plan was already attempted; roll it back or create a new plan")
-    scope, recursive = index_scope(plan.get("path"), plan.get("recursive"))
+def publish_navigation(navigation: Navigation, client) -> None:
+    bucket, prefix = navigation.bucket, navigation.prefix
+    scope, recursive = navigation.scope, navigation.recursive
     with ExitStack() as locks:
         if recursive and not scope:
             locks.enter_context(navigation_lock(client, bucket, prefix))
         else:
             # Once the first group is held, maintenance waits for us. Waiting
             # for its gate again while taking the remaining groups would deadlock.
-            groups = sorted({Path(report).parent for report in plan["reports"]})
+            groups = sorted({Path(report).parent for report in navigation.reports})
             for i, group in enumerate(groups):
                 locks.enter_context(publish_lock(client, bucket, prefix, group=group, check_gate=i == 0))
             locks.enter_context(publish_lock(client, bucket, prefix, name=PARENT_LOCK))
-        if not rollback:
-            # Check first uploads before the final LIST. A failed publisher
-            # removes its staged prefix before releasing the group lock.
-            for name in plan.get("children", []):
-                if head_if_present(client, bucket, group_lock_key(prefix, Path(name))):
-                    raise RuntimeError(f"Publication in progress at {name}. Retry refresh-gui")
+        # Check first uploads before the final LIST. A failed publisher
+        # removes its staged prefix before releasing the group lock.
+        for name in navigation.children:
+            if head_if_present(client, bucket, group_lock_key(prefix, Path(name))):
+                raise RuntimeError(f"Publication in progress at {name}. Retry refresh-gui")
         objects = scan_index(client, bucket, prefix, scope, recursive)
-        if not rollback:
-            if fingerprint(objects) != plan["source_fingerprint"]:
-                raise RuntimeError("Source tree changed; create a new plan")
-            for entry in plan["operations"]:
-                expected = (entry["previous"] or {}).get("etag")
-                if objects.get(entry["key"], {}).get("ETag") != expected:
-                    raise RuntimeError("Navigation changed; create a new plan")
-        targets = rollback_targets(plan, client, bucket, prefix, objects) if rollback else {}
-        plan["state"] = "rolling-back" if rollback else "publishing"
-        with track_progress(path, plan) as record:
-            indices = range(len(plan["operations"]))
-            for index in reversed(indices) if rollback else indices:
-                entry = plan["operations"][index]
-                key = entry["key"]
-                if rollback:
-                    if key not in targets:
-                        continue
-                    if targets[key] is None:
-                        record(index, "rolled_back", True)
-                        continue
-                    if entry["previous"]:
-                        condition = {"IfNoneMatch": "*"} if targets[key] == "*" else {"IfMatch": targets[key]}
-                        client.put_object(Bucket=bucket, Key=prefix + key,
-                                          Body=(path.parent / "backup" / key).read_bytes(),
-                                          **condition, **entry["previous"]["headers"])
-                    else:
-                        client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=targets[key])
-                    record(index, "rolled_back", True)
-                elif entry["action"] == "delete":
-                    page = str(PurePosixPath(key).with_name(gui.INDEX_FILENAME))
-                    if not legacy_navigation(client, bucket, prefix + key, objects[key]):
-                        raise RuntimeError(f"Legacy navigation changed: {key}")
-                    verify_index(client, bucket, prefix + page, path.parent / "public" / page)
-                    record(index, "attempted", True)
-                    client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=entry["previous"]["etag"])
-                else:
-                    record(index, "attempted", True)
-                    condition = {"IfMatch": entry["previous"]["etag"]} if entry["previous"] else {"IfNoneMatch": "*"}
-                    response = client.put_object(Bucket=bucket, Key=prefix + key,
-                                                 Body=(path.parent / "public" / key).read_bytes(),
-                                                 **navigation_headers(key), **condition)
-                    record(index, "published_etag", response["ETag"])
-            plan["state"] = "rolled-back" if rollback else "published"
-    print(f"Navigation {plan['state']}: {path}")
+        if {key: item["ETag"] for key, item in objects.items()} != navigation.versions:
+            raise RuntimeError("Source tree changed. Retry refresh-gui")
+
+        for key in navigation.pages:
+            condition = {"IfMatch": objects[key]["ETag"]} if key in objects else {"IfNoneMatch": "*"}
+            client.put_object(Bucket=bucket, Key=prefix + key, Body=(navigation.public / key).read_bytes(),
+                              **HTML_HEADERS, **condition)
+        for key in navigation.deletions:
+            page = str(PurePosixPath(key).with_name(gui.INDEX_FILENAME))
+            if not legacy_navigation(client, bucket, prefix + key, objects[key]):
+                raise RuntimeError(f"Legacy navigation changed: {key}")
+            verify_index(client, bucket, prefix + page, navigation.public / page)
+            client.delete_object(Bucket=bucket, Key=prefix + key, IfMatch=objects[key]["ETag"])
+    print(f"Published {len(navigation.pages)} navigation pages")
 
 
 def transfer_files(operation, files) -> None:
@@ -736,7 +577,7 @@ def publish_job(args, client=None, credentials=None) -> None:
     def upload(path):
         transfers.upload(path, prefix + path.relative_to(public).as_posix())
 
-    def publish_navigation(tree):
+    def publish_report_navigation(tree):
         previous_intro = os.environ.get(gui.SHOW_INTRO_ENV)
         previous_title = gui.PUBLIC_TITLE
         try:
@@ -871,7 +712,7 @@ def publish_job(args, client=None, credentials=None) -> None:
                         for key in deferred:
                             upload(snapshot / key)
                         upload(snapshot / gui.INDEX_FILENAME)
-                    publish_navigation(tree)
+                    publish_report_navigation(tree)
             except Exception:
                 # A new report must stay out of subsequent listings. An existing
                 # report is repaired by re-running the same publication.
@@ -925,10 +766,9 @@ def cleanup(args, client):
         legacy = None
         name = gui.NAVIGATION_METADATA_FILENAME
         if name in files:
-            previous = legacy_navigation(client, bucket, path + name, files[name])
-            if not previous:
+            legacy = legacy_navigation(client, bucket, path + name, files[name])
+            if not legacy:
                 raise ValueError(f"Unrecognized sidecar in {path}")
-            legacy = json.loads(previous[0])
         return retention.check_navigation(page, legacy)
 
     def managed(path, files, folders):
@@ -1094,7 +934,7 @@ def cleanup(args, client):
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
-    for name, help_text in (("index", "Prepare a navigation preview and rollback plan"),
+    for name, help_text in (("index", "Preview navigation without writing to S3"),
                             ("refresh-gui", "Explicitly refresh GUI across the selected archive")):
         index = commands.add_parser(name, help=help_text)
         index.add_argument("--s3-uri", required=True)
@@ -1115,9 +955,6 @@ def parser() -> argparse.ArgumentParser:
     job.add_argument("--report-name-format", choices=("job", "datetime", "datetime-hash"))
     job.add_argument("--public-dir", default="allure-s3/public")
     job.add_argument("--public-title", default=os.environ.get("ALLURE_HISTORY_PUBLIC_TITLE", "allure-history"))
-    for name in ("publish", "rollback"):
-        command = commands.add_parser(name)
-        command.add_argument("--plan", type=Path, required=True)
     return root
 
 
@@ -1135,12 +972,10 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup(args, client)
             except (OSError, ValueError, RuntimeError, BotoCoreError, ClientError) as error:
                 raise RuntimeError(f"{args.path}: {error}") from error
-        elif args.command in {"index", "refresh-gui"}:
-            plan = prepare(args, client)
-            if args.command == "refresh-gui":
-                apply_plan(plan, client)
         else:
-            apply_plan(args.plan.resolve(), client, rollback=args.command == "rollback")
+            navigation = prepare(args, client)
+            if args.command == "refresh-gui":
+                publish_navigation(navigation, client)
         return 0
     except subprocess.CalledProcessError as error:
         print(f"{error.cmd[0]} exited with status {error.returncode}", file=sys.stderr)

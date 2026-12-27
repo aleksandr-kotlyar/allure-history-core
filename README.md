@@ -231,9 +231,9 @@ the actual report URL from Core output, so `CI_PAGES_URL` is not required here.
 
 For each group, the publisher reads `history/` first. If it is empty, the
 publisher reads legacy `.history/` and leaves it untouched. New trends always
-go to `history/`. A single conditional GET per current history file provides
-both the contents for generation and the original metadata for rollback.
-A failed listing or download stops publication.
+go to `history/`. A single conditional GET per current history file supplies
+the data for generation and the metadata needed to restore shared history
+if publication fails. A failed listing or download stops publication.
 
 The default workspace is `allure-s3/public`; it must be empty before publication.
 It contains the new report, current history and a sparse navigation tree, rather
@@ -275,8 +275,8 @@ assets and history, and for legacy history imports. Each batch uses the endpoint
 region and credentials resolved by boto3. Core uploads the report entry page
 only after all assets succeed.
 
-Boto3 handles single files, navigation, conditional writes, locks, rollback
-and deletion. S3 publishing keeps every previous run, even if `REPORTS_TO_KEEP`
+Boto3 handles single files, navigation, conditional writes, locks and
+deletion. S3 publishing keeps every previous run, even if `REPORTS_TO_KEEP`
 is set. A retry replaces the same snapshot. After successful publication,
 Core deletes obsolete files inside that report, including leftovers from
 interrupted uploads and legacy files. Reserve that path exclusively for Core.
@@ -292,15 +292,14 @@ If the prefix is busy, the next job retries once per second for up to 300 second
 Set `ALLURE_HISTORY_S3_LOCK_TIMEOUT` to a whole number of seconds in the job
 environment to change the wait. Use `0` for a single attempt. A timeout fails
 the waiting job and leaves the current publisher's lock intact. Once the lock is
-acquired, `publish-job` reads the latest history. A saved navigation plan still
-needs to match the current tree.
+acquired, `publish-job` reads the latest history.
 
 Each group holds its own conditional lock from history retrieval through
 publication. Different groups can generate reports and upload assets concurrently.
 An established namespace updates its own index and latest link under its
 group lock. Structural changes also take the shared parent lock. Retries of a live report also defer its timestamp and summary
 until this point. Scoped navigation updates acquire the affected group locks and the parent
-lock. A full archive refresh or rollback takes the maintenance lock and
+lock. A full archive refresh takes the maintenance lock and
 waits for active publishers to finish.
 Pause publication and scheduled cleanup for the prefix during an upgrade.
 Update publishers, refresh jobs and cleanup jobs together. Older readers
@@ -322,8 +321,6 @@ when snapshot upload fails. Until its entry page is present, a new job prefix
 is excluded from navigation and retention. A failed job can be retried with the same ID
 in a clean local workspace. Keep snapshot IDs unique across jobs/projects sharing
 a group. Stop other publishers before inspecting a lock left by a killed job.
-The navigation rollback command below restores navigation only, not report data
-or retention deletions.
 
 The GitLab `allure-history-s3` component and GitHub `s3` action expose this flow.
 The separate `allure-history-s3-index` component and `s3-index` action manage
@@ -340,10 +337,9 @@ allure-history-s3-refresh-gui \
 ```
 
 This script rebuilds all navigation HTML, latest pointers and report rows
-from storage without transferring report bodies or history. It keeps a preview,
-exact plan and backups in `allure-gui-refresh`; retain the entire directory for
-`allure-history-s3 rollback --plan allure-gui-refresh/plan.json`. For preview and
-review before writing, use the separate `index` and `publish` commands below.
+from storage without transferring report bodies or history. It publishes only
+changed pages and keeps the generated HTML under `allure-gui-refresh/public/`.
+Use `allure-history-s3 index` for a read-only preview.
 
 A point refresh reuses the direct child shortcuts in the embedded index.
 For legacy indexes without these shortcuts, use `--recursive true` on the
@@ -396,7 +392,7 @@ The `allure-history-s3` adapter handles S3 I/O; the index generator stays local.
 It uses boto3's normal AWS credential/configuration chain, including profiles,
 workload identity and `AWS_ENDPOINT_URL_S3` for compatible endpoints.
 
-Prepare a preview, a navigation change plan and backups without writing to S3.
+Generate a local HTML preview without writing to S3.
 
 ```bash
 ALLURE_HISTORY_SHOW_FOOTER=false allure-history-s3 index \
@@ -444,43 +440,23 @@ The adapter keeps neighbouring projects, namespaces, and empty indexed groups.
 For unnamed-time reports it falls back to the actual S3 index object's
 LastModified time, never the local fetch time.
 
-Review `allure-navigation/public/index.html` and `plan.json`. Preserve the whole
-directory as the rollback artifact. Regenerate version 1 plans before publishing.
-Rollback still accepts version 1 artifacts. These are separate, explicit write commands:
+Open `allure-navigation/public/index.html` to review the preview. To publish,
+run `allure-history-s3 refresh-gui` with the same settings and an empty output
+directory. It regenerates navigation from current S3 data in a single run.
 
-```bash
-allure-history-s3 publish --plan allure-navigation/plan.json
-allure-history-s3 rollback --plan allure-navigation/plan.json
-```
+Core checks the source keys and ETags under lock before writing. It
+conditionally writes changed pages and removes verified legacy
+JSON files. New HTML uses `text/html; charset=utf-8` and `Cache-Control: no-cache`.
+The endpoint must enforce conditional writes and deletes
+(`If-Match` and `If-None-Match`). A full refresh waits for active publishers.
+Scoped refreshes coordinate with publishers in the affected namespaces.
 
-Publication validates all listed keys and ETags, then conditionally writes
-the planned pages and removes verified legacy JSON files. Keep the progress
-file (`plan.*.jsonl`) alongside `plan.json` until the command finishes.
-Ordinary plans use version 2 (3 during an interrupted run). Plans that retire
-legacy JSON use version 4 (5 during an interrupted run) so older tools reject
-them before making changes. Use the same tool version for rollback. A shared
-maintenance lock waits for publishers before a full-tree refresh. Targeted
-refreshes coordinate with publishers in the affected namespaces.
-Changed sources require a new preview; conflicts are never overwritten blindly.
-New HTML uses `text/html; charset=utf-8` and `Cache-Control: no-cache`.
-
-Before rollback, stop automatic GUI publication and download the complete
-artifact from the publishing job, including partial failures. Rollback restores
-previous HTML, legacy JSON and their HTTP metadata. It deletes only new objects
-from that plan. It refuses to overwrite navigation changed by another publisher.
-It can recover a partial upload or a lost upload response. Git revert alone does
-not restore S3 objects. No `sync --delete` is used.
-
-The endpoint must enforce conditional PUT/DELETE (`If-Match`/`If-None-Match`);
-unsupported operations fail without an unconditional fallback. Publication is
-atomic per object, not across the entire navigation tree. Raw report publishers
-can add reports during publication; refresh navigation again after such runs.
-Use bucket-policy access: per-object ACLs, tags, encryption overrides and object
-lock settings are not preserved by the rollback artifact. Object modification
-times/version IDs naturally change when HTML is restored. A killed process can
-leave `.allure-history-index.lock`: inspect the plan and confirm no publisher is
-running before manually removing that exact lock. No automatic expiry takeover
-is attempted. Never include the rollback artifact under the indexed S3 prefix.
+Publication is atomic per object. An interruption can leave some pages
+updated. A killed process can leave
+`.allure-history-index.lock`. Confirm that no publisher is running before
+removing that exact lock. Locks do not expire automatically.
+If external publishers add reports during publication, refresh navigation
+to include them.
 
 ## Development
 
@@ -562,13 +538,12 @@ of the existing `.modified_at` marker so a rebuilt index preserves retries.
 allure-history-s3 refresh-gui --s3-uri s3://reports/team \
   --public-url https://reports.example/team --output-dir repair \
   --path dev/app --recursive false
-allure-history-s3 rollback --plan repair/plan.json
 ```
 
 With a path, recursion defaults to false. Use `/` for the archive root.
 `ALLURE_INDEX_PATH` and `ALLURE_INDEX_RECURSIVE` provide the same options.
 Without either, legacy CLI calls still process the full prefix. Use `index`
-to prepare a plan only. A point refresh lists direct children and may read
+to preview HTML locally. A point refresh lists direct children and may read
 direct reports, but never inspects child namespace indexes. Repair those by
 path or select recursion. A targeted project refresh accepts `ALLURE_DEFAULT_NS`
 to change the primary branch. A broader refresh preserves each saved choice.

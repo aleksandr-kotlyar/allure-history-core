@@ -1044,9 +1044,9 @@ def test_refresh_repairs_partially_restored_job_before_retention(publication, mo
     monkeypatch.setenv("REPORTS_TO_KEEP", "3")
     s3.publish_job(args, client)
     del client.objects[f"{ROOT}/job_3/index.html"]
-    plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                         public_title="refresh", output_dir="refresh"), client)
-    s3.apply_plan(plan, client)
+    preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
+                                            public_title="refresh", output_dir="refresh"), client)
+    s3.publish_navigation(preview, client)
 
     args.public_dir = "second/public"
     monkeypatch.setenv("GITHUB_RUN_ID", "4")
@@ -1061,15 +1061,15 @@ def test_refresh_between_group_listing_and_json_read_keeps_publication_valid(pub
     monkeypatch.setenv("REPORTS_TO_KEEP", "4")
     s3.publish_job(args, client)
     client.add(f"{ROOT}/job_1/widgets/summary.json", b'{"statistic":{"passed":17}}')
-    plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                         public_title="refresh", output_dir="refresh"), client)
+    preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
+                                            public_title="refresh", output_dir="refresh"), client)
     get = client.get_object
 
     def refresh_before_read(**kwargs):
         if kwargs["Key"] == f"{ROOT}/index.html":
             monkeypatch.setattr(client, "get_object", get)
             # Simulate an existing, older writer without namespace locking.
-            client.add(f"{ROOT}/index.html", (plan.parent / "public" / GROUP / "index.html").read_bytes())
+            client.add(f"{ROOT}/index.html", (preview.public / GROUP / "index.html").read_bytes())
         return get(**kwargs)
 
     monkeypatch.setattr(client, "get_object", refresh_before_read)
@@ -1117,9 +1117,9 @@ def test_incomplete_index_uses_refreshed_rows_and_rolls_back_to_fresh_json(publi
     def refresh_during_generation(**kwargs):
         build(**kwargs)
         client.add(f"{ROOT}/job_1/widgets/summary.json", b'{"statistic":{"passed":23}}')
-        plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                             public_title="refresh", output_dir="refresh"), client)
-        client.add(cache, (plan.parent / "public" / GROUP / "index.html").read_bytes())
+        preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
+                                                public_title="refresh", output_dir="refresh"), client)
+        client.add(cache, (preview.public / GROUP / "index.html").read_bytes())
         refreshed.update(client.objects[cache])
         client.fail_key = cache
         client.fail_after_write = after_write
@@ -1552,9 +1552,9 @@ def test_refresh_of_same_latest_report_updates_index_version(publication, monkey
     args, client, _, _ = publication
 
     def refresh(title):
-        plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                             public_title=title, output_dir=title), client)
-        s3.apply_plan(plan, client)
+        preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
+                                                public_title=title, output_dir=title), client)
+        s3.publish_navigation(preview, client)
         return embedded(client.objects["archive/index.html"]["body"])
 
     before = refresh("first")
@@ -1631,14 +1631,25 @@ def test_folder_markers_are_not_downloaded_or_pruned_from_retained_reports(publi
     assert "archive/other/" in client.objects
 
 
-def test_global_gui_refresh_is_explicit_and_can_be_rolled_back(publication, monkeypatch):
+@pytest.mark.parametrize("command", ["index", "refresh-gui"])
+def test_gui_commands_write_only_html_and_only_refresh_publishes(publication, monkeypatch, command):
     args, client, _, _ = publication
     before = deepcopy(client.objects)
     import boto3
     monkeypatch.setattr(boto3, "client", lambda service: client)
 
-    assert s3.main(["refresh-gui", "--s3-uri", args.s3_uri, "--public-url", args.public_url,
-                    "--output-dir", "gui-refresh"]) == 0
+    output = Path("gui-refresh")
+    assert s3.main([command, "--s3-uri", args.s3_uri, "--public-url", args.public_url,
+                    "--output-dir", str(output)]) == 0
+    assert list(output.iterdir()) == [output / "public"]
+    assert {path.name for path in output.rglob("*") if path.is_file()} == {"index.html"}
+    root = (output / "public/index.html").read_bytes()
+    if command == "index":
+        assert not client.writes
+        assert client.objects == before
+        return
+
+    assert client.objects["archive/index.html"]["body"] == root
 
     assert client.objects["archive/other/main/index.html"]["body"] != b"old neighbour group GUI"
     assert embedded(client.objects["archive/other/index.html"]["body"])["latest"] is None
@@ -1646,8 +1657,6 @@ def test_global_gui_refresh_is_explicit_and_can_be_rolled_back(publication, monk
     for key, item in before.items():
         if "/job_" in key or "/history/" in key:
             assert client.objects[key] == item
-    s3.apply_plan(Path("gui-refresh/plan.json").resolve(), client, rollback=True)
-    assert client.objects == before
 
 
 def test_incomplete_upload_is_hidden_from_navigation_and_retention(publication):
@@ -2068,9 +2077,9 @@ def test_refresh_after_publish_preserves_all_jobs_and_the_latest_by_time(publica
             assert f"{ROOT}/job_2/index.html" in client.objects
             assert f"{ROOT}/job_2/data/log.txt" in client.objects
             refreshed.append(True)
-            plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                                 public_title=args.public_title, output_dir="refresh"), client)
-            s3.apply_plan(plan, client)
+            preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
+                                                    public_title=args.public_title, output_dir="refresh"), client)
+            s3.publish_navigation(preview, client)
         return result
 
     monkeypatch.setattr(client, "delete_object", unlock)
@@ -2154,11 +2163,11 @@ def test_refresh_during_retry_cannot_observe_uncommitted_report_dates(publicatio
         if kwargs["Key"] == PARENT_LOCK and not refreshed:
             refreshed = True
             assert client.objects[f"{ROOT}/job_3/.modified_at"]["body"].startswith(b"2003")
-            plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                                 public_title=args.public_title, output_dir="refresh"), client)
+            preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
+                                                    public_title=args.public_title, output_dir="refresh"), client)
             # An older writer can still submit a preview while this group is locked.
             for page in ("index.html", "latest/index.html"):
-                client.add(f"{ROOT}/{page}", (plan.parent / "public" / GROUP / page).read_bytes())
+                client.add(f"{ROOT}/{page}", (preview.public / GROUP / page).read_bytes())
             client.fail_key = "archive/index.html"
         return put(**kwargs)
 
@@ -2306,9 +2315,9 @@ def test_dated_retry_after_refresh_keeps_identity_and_url(publication, monkeypat
     assert result["report_url"] in outputs.read_text()
     original = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"][name]
     del client.objects[f"{ROOT}/index.html" if lost == "index.html" else f"{ROOT}/{name}/.modified_at"]
-    plan = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
-                                         public_title="refresh", output_dir="refresh"), client)
-    s3.apply_plan(plan, client)
+    preview = s3.prepare(argparse.Namespace(s3_uri=args.s3_uri, public_url=args.public_url,
+                                            public_title="refresh", output_dir="refresh"), client)
+    s3.publish_navigation(preview, client)
     row = embedded(client.objects[f"{ROOT}/index.html"]["body"])["reports"][name]
     assert row["report_id"] == "901"
     assert row["modified_at"] == original["modified_at"]
