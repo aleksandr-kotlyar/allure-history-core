@@ -84,3 +84,32 @@ jobs:
           fi
           test "$(skopeo inspect --raw "docker://$target:$version" | sha256sum | cut -d' ' -f1)" = "$digest"
           echo "Core $version | $target@sha256:$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  mirror_test_image:
+    name: Mirror the Core 1295373 test image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test-core-image-1295373' && github.repository == 'aleksandr-kotlyar/allure-history-core'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Install registry client
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+      - name: Verify the Core revision and copy the pinned image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          revision=12953739b2dfb2cd2e6c16f3ff21ead6d8399471
+          digest=sha256:70e9618b041923665ba1e14dac0598739b96c20426240f357def9e42a8332d90
+          source="docker://registry.gitlab.com/aleksandr-kotlyar/allure-history-core@$digest"
+          target="docker://ghcr.io/aleksandr-kotlyar/allure-history-core"
+          tag="sha-$revision"
+          skopeo inspect --config "$source" | jq -e --arg sha "$revision" '.config.Labels["org.opencontainers.image.revision"] == $sha'
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          tags=$(skopeo list-tags "$target")
+          if ! jq -e --arg tag "$tag" '.Tags | index($tag) != null' <<< "$tags"; then
+            skopeo copy --all --preserve-digests "$source" "$target:$tag"
+          fi
+          test "sha256:$(skopeo inspect --raw "$target:$tag" | sha256sum | cut -d' ' -f1)" = "$digest"
